@@ -227,7 +227,7 @@ AI's Choice, 4 seeds per cell; the count is how often the right girl does it.
   - **A hand-written sentence naming hair colors** ("the girl with short white hair is
     braiding the long red hair of…") put the right *hair* on the doer (lap pillow and braiding
     4/4), but the outfits stayed with the image halves, so each girl wore the other's clothes.
-  - **A Precise Reference of a pose image** (Strength 0.8): it replaced both characters' looks
+  - **A Precise Reference of a pose image** (Strength 0.8; the IP-Adapter, before the Pose type): it replaced both characters' looks
     with the reference's, on every seed. The adapter carries looks, not composition.
   - **img2img from a correctly posed image** (denoise 0.8): about 1 in 4, with the init
     image's colors muddying the result.
@@ -315,103 +315,100 @@ pass's time.
 
 ## Precise Reference
 
-Runs the trained [LuciferTC/Anima-IP-Adapter](https://huggingface.co/LuciferTC/Anima-IP-Adapter)
-("Character_Reference"): SigLIP2 encodes the reference, and each of Anima's 28 DiT blocks gets
-an extra cross-attention onto it.
+Runs [SnapRef v3](https://huggingface.co/0ppxnhximxr/snapref-v3), trained on Anima base v1.0.
+Anima reads each reference itself, once, at timestep 0 with the adapter's "ref" LoRA on, and every
+self-attention's keys and values of that pass are kept. At each step the image's self-attention
+("tgt" LoRA on) reads them beside its own keys. `lib_stagehand/snapref.py` is adapted from
+[ArcAnima/SnapRef-Forge-Neo](https://github.com/ArcAnima/SnapRef-Forge-Neo) (Apache-2.0); the
+weights are non-commercial.
 
-### What the A/B testing found
+### The blind test that picked it (2026-12-19)
 
-Grids over Lily (Duolingo), Wumpus 2D and 3D, Fern, a Mucha poster and a Van Gogh, all with
-prompts that contradict the reference's scene:
+Against the IP-Adapter used until then (LuciferTC/Anima-IP-Adapter, Fidelity 0.6) and no
+reference at all. 12 scenes, one seed each, judged in blind pairs, winner stays. Scenes won:
 
-- **Characters** come through at Strength 1 / Fidelity 1: hair, face, outfit. The prompt's
-  scene and pose survive.
-- **Plain backgrounds matter.** A reference on a dark or busy background gets its background
-  and pose copied (2D Wumpus); the same character on white doesn't (3D Wumpus).
-- **Style references** work on their own at about Strength 0.5. At 1.0 they copy the whole
-  artwork (Mucha's frame, Van Gogh's river).
-- **Character + Style together:** the character dominates and the style mostly tints colors
-  (Fern's hair goes reddish next to Mucha).
-- **Several cards add up:** three angles of one character at 1.0 each still looked right.
-- **Blocks and steps:** the early half of the blocks contributes nothing and the late half
-  carries everything. Cutting the step window short barely matters. Neither is exposed.
-- No setting was found that separates a character from its art style, so the Type is only a
-  Strength preset.
+| One character (6 scenes) | won | Two characters (6 scenes) | won |
+|---|---|---|---|
+| **SnapRef, Character** | **4** | **SnapRef, duo mode + regions** | **4** |
+| SnapRef, Character & Style, no description | 1 | SnapRef, Character & Style + regions | 1 |
+| IP-Adapter | 1 | SnapRef, Character + regions | 1 |
+| SnapRef, Character & Style | 0 | IP-Adapter + regions | 0 |
+| no reference | 0 | no reference | 0 |
+
+- The IP-Adapter's one win was the black silhouette character. With two characters it lost every
+  pair it was in.
+- The judge's only notes were about eye color: a black-eyed character came out with red eyes. The
+  prompts didn't name a color; with "black eyes" in them it's right, in all three scenes tried.
+- Not tested blind: Style, three or more characters, several references of one character.
+
+### Pose pictures (2026-12-20)
+
+The **Pose** type runs [Role Ref KV v3.1](https://huggingface.co/AnticPan/Anima-Role-Ref-KV)
+(`snapref.RoleSession`): the character at frame 10, the pose picture stretched over the image at
+frame 20, positive pass only, 0.5625 MP. Three blind rounds against depth + silhouette ControlNet,
+scenes won:
+
+| Round | ControlNet 1.0 | ControlNet 0.7, ending at 0.5 | Role Ref KV |
+|---|---|---|---|
+| 1 (6 scenes; depth only won 1) | 0 | 3 | 2, for all steps |
+| 2 (10 scenes) | 0 | 6 | 4, for all steps |
+| 3 (10 scenes) | | 5 | 4 until 50% of the steps, 1 until 30%, then SnapRef |
+
+- For all steps its poses were the most faithful, but its faces and style were weaker. SnapRef taking
+  over halfway kept the style. The winners split by kind: hands in front (stretching, scarf, hand to
+  the camera, hand on cheek) to Role Ref KV, most whole-body poses (couch, railing) to ControlNet.
+- Rounds 4 and 9 asked if one Pose card should switch ControlNet on too (both = the Pose card and depth +
+  silhouette at 0.7 until 50%). Pairs won:
+
+  | | With a character reference (23 poses) | Prompt only (nine OCs x 2 poses) |
+  |---|---|---|
+  | both vs ControlNet | 11 - 3 | |
+  | Pose card vs ControlNet | 5 - 6, 1 same | **10 - 5**, 3 same |
+  | both vs Pose card | 8 - 7, 2 same | 6 - 6, 6 same |
+
+  So the Pose card stays by itself: ControlNet adds nothing to it on average. Prompt only, ControlNet's
+  five were whole bodies seen from a distance or above (chair x 2, cart, squatting, hand at the camera);
+  with a reference some of the same poses went the other way, so that's a lean, not a rule.
+- **Two characters are different** (8 poses, prompt and boxes only, no references): both together won 6 of 8.
+  Pairs: 7 - 0 against ControlNet, 5 - 2 against the Pose card, and the Pose card 1 - 0 (1 same) against
+  ControlNet. Looks still bled between the two in the thumbs up and dragging poses, whatever the method.
+- **Sideways and upside-down pictures** (5): the Pose card did better with the picture as it is (3 - 1, 1 both
+  bad) than turned upright with the result turned back, so it has no turn button. ControlNet was the
+  other way round (3 - 1 for turned upright, 1 same).
+- Looked at, not judged blind: two characters (both follow the pose, both keep their looks), a pose on
+  one character's card (only she follows it), no character reference (right pose, a stray color).
+- It's laid over the whole image, so it sits out hires fix, ADetailer, "only masked" inpainting and
+  Krita's selections.
 
 ### How it hooks in
 
-- The adapter's query is the block's own `q_norm(q_proj(x))`, from the shared hook.
-- Its output is added, gated, after the whole block, which is where the adapter was trained to
-  inject.
-
-Three deliberate differences from the ComfyUI node:
-
-- **All of the LoRA is loaded.** The checkpoint's LoRA covers `self_attn`, `cross_attn` and
-  `mlp`; the node's regex loads only `cross_attn`. Here all of it goes through Forge's own
-  `load_lora` / `add_patches`. Without the LoRA the adapter copies the reference's pose far
-  more often.
-- **Strength scales the injected output.** At small nonzero strengths that differs from the
-  node, which scales the SigLIP tokens before projections that have biases.
+- Everything goes through Forge's object patches on a clone of the unet: the LoRAs as wrapped
+  Linears, the references in `blocks.N.self_attn.forward`. Character Prompts works on the
+  cross-attention, so the two don't meet.
+- **Regions** (not in the official extension): each reference is its own attention group with its
+  own bias, log(her region weight) per image token. SnapRef's duo mode without them mixes the two
+  characters up (one of them twice, earrings on the wrong one).
+- **Fidelity** (also ours): how much less the negative pass reads the reference. 1 (positive only)
+  is what the adapter does by itself. 0.6 looked nearly the same on one seed, so the default is 1.
+- With 1 for both, the port matches the official extension pixel for pixel (Character & Style,
+  Character at Fidelity 0.6, and Style at 0.7).
+- A negative Strength isn't possible: the reference's weight is inside a softmax.
 - **Transparency is flattened onto white** before encoding. A plain RGB conversion turns it
   black, and the reference transfers that.
 
-### Fidelity A/B (2026-10-06)
-
-The friend's X/Y/Z complaint ("connected to the wrong parameter") was not wiring: each X/Y/Z
-cell matched the same values set by hand pixel for pixel. Fidelity just changes little over
-part of its range. Two other meanings were tried against the current one (strength 1, a
-fox-girl reference, a cafe prompt that contradicts it, two seeds, fidelity 0-1):
-
-- **current** (how much CFG amplifies the reference): reads like NovelAI's fidelity -- 0 keeps
-  the gist (hair, ears), 1 copies outfit, markings and ornaments. Most of the change sits in
-  one step, between 0.5 and 0.75 here (between 0 and 0.5 in the friend's grid).
-- **pooled tokens** (SigLIP's grid averaged at low fidelity): noise below 0.75. Out of
-  distribution for the adapter.
-- **late blocks scaled by fidelity**: barely any effect at any value.
-
-Picked by eye: the current one, on both seeds. Unsolved: an even slider (where the step
-falls depends on the reference and the strength).
-
-### Fidelity default: blind test (2026-10-08)
-
-Fidelity 1.0 / 0.8 / 0.6 / 0.4, whole-image references at Strength 1 in total, five subjects
-(Hsin, Shadow, Label's Occultist skin, Duolingo's Lily, Wumpus) x two seeds, the full pipeline
-(style LoRA, hires, ADetailer). Ranked blind, best first. Shadow and Wumpus were "all equally
-bad" (the reference didn't carry them at any value), so 6 images count:
-
-| Fidelity | ranks | mean |
-|---|---|---|
-| 0.6 | 1 2 1 3 2 2 | **1.83** |
-| 0.4 | 2 1 4 4 1 1 | 2.17 |
-| 0.8 | 4 4 2 1 3 3 | 2.83 |
-| 1.0 (old default) | 3 3 3 2 4 4 | 3.17 |
-
-0.6 is the new default: the best mean, never last. 0.4 won three images but came last on both
-Labels. Label was "all pretty bad and inaccurate" at every value. Older images still paste back
-at the 1.0 they were made with.
-
 ### Cost
 
-About **1 s per image** (5.5 s vs 4.4 s at 768×1024, 30 steps, RTX 5090):
+First pass, RTX 5090, with / without: one reference at 768x1024 10-11 s / 7 s; two at 1024x1024 to
+1280x1024 16-22 s / 11-13 s. Each reference's keys and values take about 0.9 GB per megapixel while sampling.
 
-- The adapter LoRA's patch set gets a stable id, so between consecutive reference generations
-  Forge keeps the patched weights instead of re-patching the whole model (~1.6 s).
-- The adapter has one `ModelPatcher` for the process, so it isn't re-uploaded each run.
-
-Any pass *without* the LoRA does force that re-patch: another job in between, or an ADetailer
-face pass without a card ticked for it. With one ticked, the face pass was ~3 s/image faster
-and kept the face closer to the reference (Fern's eyes stayed purple instead of drifting
-darker).
-
-### Per character, and which passes (2026-10-07)
+### Per character, and which passes (2026-10-07, with the IP-Adapter)
 
 Every card used to go over the whole image, so two characters' references blended into one.
 Now a card is for the whole image or for one Character Prompts card:
 
-- **Sampling:** the card's injected output is multiplied, per token, by that character's
-  weight from `RegionSession.weights` -- the same blend her prompt gets, overlap shares
-  included. The adapter's output is added after the block and is linear in it, so this is a
-  clean mask (test_core `test_ip_target`). Hires reuses the regions, so it masks the same way.
+- **Sampling:** the reference is weighed, per token, by that character's weight from
+  `RegionSession.weights` -- the same blend her prompt gets, overlap shares included. Hires reuses
+  the regions, so it masks the same way.
 - **ADetailer:** Character Prompts already matches each detection to a character; it now does
   so even when the ADetailer prompt doesn't use `[PROMPT]`, and tags the face's i2i with
   `_nai_character`. A character's card goes to her face only, unmasked (the crop is hers).
@@ -455,7 +452,8 @@ the arg layout are unchanged (still 4 cards with `for`); only where a card is dr
   on delete, copy on duplicate, swap on ↑ / ↓, targets on undo). The undo snapshot carries the
   targets, so Ctrl+Z after ↑ puts them back too; images deleted with a card don't come back.
 - Type is gone from the UI: it only set the starting Strength (1.0 / 0.5). Still an arg and in
-  the PNG info.
+  the PNG info. (Back since SnapRef, 2026-12-19: there it picks
+  the adapter's mode.)
 
 ### History
 

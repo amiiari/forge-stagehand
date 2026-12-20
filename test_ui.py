@@ -295,6 +295,35 @@ async def check_reference(page, image):
     print("ok  her reference follows ↑ / ↓ (and their undo), is copied by ⧉, and goes with her card")
 
 
+async def check_pose(page, image):
+    """A Pose card next to a character's: no Fidelity or passes to set, applied, and back from the PNG info."""
+    if not await page.js("!!gradioApp().querySelector('#nai_t2i_pr')"):
+        return
+    await setup(page)
+    kind = "gradioApp().querySelector('#nai_t2i_pr2_type input')"
+    hidden = "!gradioApp().querySelector('#nai_t2i_pr2_hires')?.offsetParent && !!gradioApp().querySelector('#nai_t2i_pr2_type')?.offsetParent"
+    for n in (1, 2):
+        await page.js("gradioApp().querySelector('#nai_t2i_pr .nai-add').click()")
+        assert await page.wait(f"!!gradioApp().querySelector('#nai_t2i_pr{n}_image input[type=file]')", 10), "+ didn't add a reference card"
+        await page.upload(f"#nai_t2i_pr{n}_image input[type=file]", image)
+        assert await page.wait(f"!!gradioApp().querySelector('#nai_t2i_pr{n}_image img')", 20), "the reference never showed in its card"
+    assert not await page.js(hidden), "a Character card lost its passes"
+    await drag(page, "#nai_t2i_pr2_type input", 0, 0)  # a real click: the list opens on focus
+    option = "Array.from(gradioApp().querySelectorAll('#nai_t2i_pr2_type [role=option], [role=listbox] [role=option]')).find(o => o.textContent.trim().endsWith('Pose'))"
+    assert await page.wait(f"!!{option}", 10), "no Pose in the type list"
+    await page.js(f"{option}.dispatchEvent(new MouseEvent('mousedown', {{bubbles: true}}))")
+    assert await page.wait(f"{kind}.value === 'Pose' && {hidden}", 10), "picking Pose didn't hide Fidelity and the passes"
+    await page.type("#txt2img_prompt textarea", "1girl, solo, park")
+    info = await page.generate()
+    assert "PR 2 type: Pose" in info and "PR engine: SnapRef v3 + Role Ref KV v3.1" in info, f"the pose picture wasn't applied:\n{info}"
+    await setup(page)
+    await page.type("#txt2img_prompt textarea", info)
+    await page.js("gradioApp().querySelector('#paste').click()")
+    assert await page.wait(f"{kind}?.value === 'Pose' && !!gradioApp().querySelector('#nai_t2i_pr2_image img') && {hidden}", 20), \
+        "pasted PNG info didn't bring the Pose card back"
+    print("ok  a Pose card: applied next to a character's reference, and back from pasted PNG info")
+
+
 PRESET_NAME = "stagehand test preset"
 PRESET_TEXT = "girl, red hair,\nblack suit, pencil skirt,\n\nsmug"  # line breaks must survive
 PRESETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "stagehand character presets.json")
@@ -446,6 +475,7 @@ async def main(url, batch):
             await check_positions(page)
             await check_paste(page, info)
             await check_reference(page, image)
+            await check_pose(page, image)
             await check_transparent(page)
             try:
                 await check_presets(page)

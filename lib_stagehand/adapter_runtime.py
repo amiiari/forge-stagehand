@@ -1,9 +1,8 @@
-"""Process-wide state for Precise Reference: the adapter, its ModelPatcher, the SigLIP2
-encoder and the encoded-reference cache.
+"""Process-wide state for Precise Reference: the adapters and the encoded-reference cache.
 
 It lives in a lib module (imported once, cached in sys.modules) rather than in the script,
-which Forge re-executes on every Reload UI -- that left the old adapter (~0.5 GB), encoder
-and patcher alive next to fresh copies.
+which Forge re-executes on every Reload UI -- that would leave the old adapter (~0.8 GB)
+alive next to a fresh copy.
 """
 
 import os
@@ -12,62 +11,43 @@ import torch
 
 from modules.paths import models_path
 
-from backend import memory_management
-from backend.patcher.base import ModelPatcher
-
-from lib_stagehand.ip_adapter import encode_reference, image_key, load_adapter
+from lib_stagehand.snapref import MEGAPIXELS, Adapter, RoleAdapter, image_key, resize
 
 ADAPTER_DIR = os.path.join(models_path, "precise_reference")
-ADAPTER_FILE = "ip_adapter-Character_Reference-10.safetensors"
-SIGLIP_DIR = "siglip2-base-patch16-512"
+ADAPTER_FILE = "snapref_v3.safetensors"
+POSE_FILE = "anima-role-ref-kv-v3.1.safetensors"
 
-_adapter = None
-_encoder = None
-_patcher = None
-_tokens = {}
+_adapters = {}
+_latents = {}
 
 
-def adapter():
-    """(AnimaIPAdapter, lora state dict, metadata), loaded on first use."""
-    global _adapter
-    if _adapter is None:
-        path = os.path.join(ADAPTER_DIR, ADAPTER_FILE)
-        if not os.path.isfile(path) or not os.path.isdir(os.path.join(ADAPTER_DIR, SIGLIP_DIR)):
-            raise FileNotFoundError(f"Precise Reference needs {ADAPTER_FILE} and {SIGLIP_DIR}/ in {ADAPTER_DIR} -- see the extension's README")
-        _adapter = load_adapter(path)
-    return _adapter
+def _load(kind, file, what):
+    if file not in _adapters:
+        path = os.path.join(ADAPTER_DIR, file)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"{what} needs {file} in {ADAPTER_DIR} -- see the extension's README")
+        _adapters[file] = kind(path)
+    return _adapters[file]
 
 
-def patcher(unet, module):
-    """One ModelPatcher for the process: Forge tracks loaded models by patcher identity, so
-    a fresh one per generation (add_extra_torch_module_during_sampling) re-uploaded the
-    adapter every time."""
-    global _patcher
-    # Must match the activations, i.e. the computation dtype. (add_extra_torch_module's
-    # own cast reads diffusion_model.dtype, which Anima's module doesn't have.)
-    module.to(unet.model.computation_dtype)
-    if _patcher is None or _patcher.load_device != unet.load_device:
-        _patcher = ModelPatcher(model=module, load_device=unet.load_device, offload_device=unet.offload_device)
-    return _patcher
+def adapter() -> Adapter:
+    """The SnapRef adapter (CPU), loaded on first use."""
+    return _load(Adapter, ADAPTER_FILE, "Precise Reference")
 
 
-def reference_tokens(image) -> torch.Tensor:
-    """SigLIP2 tokens of a flattened RGB array, cached per image (16 most recent)."""
-    global _encoder
-    key = image_key(image)
-    if key not in _tokens:
-        if _encoder is None:
-            from transformers import SiglipVisionModel
+def pose_adapter() -> RoleAdapter:
+    """Role Ref KV, for pose pictures (CPU), loaded on first use."""
+    return _load(RoleAdapter, POSE_FILE, "a Pose reference")
 
-            _encoder = SiglipVisionModel.from_pretrained(os.path.join(ADAPTER_DIR, SIGLIP_DIR)).eval()
-        device = memory_management.get_torch_device()
-        memory_management.free_memory(memory_management.module_size(_encoder), device)
-        _encoder.to(device)
-        try:
-            tokens = encode_reference(_encoder, image, device).cpu()
-        finally:
-            _encoder.to("cpu")
-        if len(_tokens) >= 16:
-            _tokens.pop(next(iter(_tokens)))
-        _tokens[key] = tokens
-    return _tokens[key]
+
+@torch.inference_mode()
+def reference_latent(image, vae, megapixels=MEGAPIXELS) -> torch.Tensor:
+    """A reference (flattened RGB array) as the sampler's latent, cached (16 most recent)."""
+    key = image_key(image), megapixels
+    if key not in _latents:
+        pixels = torch.from_numpy(resize(image, megapixels)).float().div(255.0).unsqueeze(0)
+        latent = vae.first_stage_model.process_in(vae.encode(pixels)).detach().cpu()
+        if len(_latents) >= 16:
+            _latents.pop(next(iter(_latents)))
+        _latents[key] = latent.unsqueeze(2) if latent.ndim == 4 else latent
+    return _latents[key]

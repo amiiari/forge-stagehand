@@ -74,12 +74,13 @@ or Separate pass (only her), or Whole image (every character gets them, Forge's 
 ## Install
 
 Clone into Forge Neo's `extensions` folder and restart. Character Prompts needs nothing
-else. Precise Reference needs two models in `models\precise_reference\` (about 2 GB):
+else. Precise Reference needs one file in `models\precise_reference\` (about 0.8 GB; its license is
+non-commercial):
 
 | File | From |
 |---|---|
-| `ip_adapter-Character_Reference-10.safetensors` | [LuciferTC/Anima-IP-Adapter](https://huggingface.co/LuciferTC/Anima-IP-Adapter) |
-| `siglip2-base-patch16-512\` (`config.json`, `preprocessor_config.json`, `model.safetensors`) | [google/siglip2-base-patch16-512](https://huggingface.co/google/siglip2-base-patch16-512) |
+| `snapref_v3.safetensors` | [0ppxnhximxr/snapref-v3](https://huggingface.co/0ppxnhximxr/snapref-v3) |
+| `anima-role-ref-kv-v3.1.safetensors` (only for the **Pose** type, 265 MB, non-commercial too) | [AnticPan/Anima-Role-Ref-KV](https://huggingface.co/AnticPan/Anima-Role-Ref-KV) |
 
 Transparent needs ToonOut and ViTMatte in `models\toonout\` (about 1.3 GB):
 
@@ -279,10 +280,20 @@ Up to 4 references in all, in two places:
 
 Drop an image in, then:
 
-- **Strength**: how much of the reference goes in: about 1 for a character, about 0.5 for an
-  art style. 0 ignores the card; negative pushes away from it.
-- **Fidelity**: how hard the reference is to override with the prompt. 0.6 by default: in a
-  blind test it ranked best (1.0, the old default, ranked last). Raise it for a closer copy.
+- **Type**: **Character** copies who it is (your prompt decides the art style), **Style** only how
+  it's drawn, **Character & Style** both. When two or more characters have their own references,
+  Character and Character & Style do the same: a mode trained for two characters, each over her
+  own part of the image.
+- **Pose**: copies the pose and the camera angle, not who's in the picture. It works with just your
+  prompt or next to a character's own reference; describe the pose in the prompt too. It's read for the
+  first half of the steps; then the prompt and the other references finish the faces and the style. In
+  blind tests it did as well as depth + silhouette ControlNet or better. With two characters, use both
+  together: that clearly won. With one, adding ControlNet made no difference overall. The picture is stretched
+  over the whole image, so give it about the same shape; on a character's card only her part follows
+  it. First pass only, and not when inpainting only the masked part. Without a character's reference
+  it can bring colors along.
+- **Strength**: how much the reference counts. 1 is normal, 0 ignores the card.
+- **Fidelity**: 1 is normal. Lower it if the reference overrules something in your prompt.
 - **Also use in: Hires fix / ADetailer (faces)**: keep the reference in that pass too. Off (the
   default), it only guides the first pass, the one that draws the picture, and Hires fix and
   ADetailer refine without it -- in a blind test that ranked best on every image. Tick
@@ -291,20 +302,16 @@ Drop an image in, then:
 
 Tips:
 
-- **Whole-image cards blend into one**: the same character from a few angles works well; two
-  different characters become one. For two characters, give each her own cards.
-- Cards add up, so lower each card's Strength when using three or four.
-- A reference on a plain background transfers the character; on a busy one it also copies the
-  background and pose. If that happens, lower Fidelity (~0.4).
-- A style reference works best at about 0.5; at 1.0 it copies the whole artwork.
-- It carries looks, not poses: a pose reference (a meme with two people pointing) didn't move
-  the characters into its pose.
+- **Still describe the character**, above all small things like the **eye color**. With only the
+  hair and outfit in the prompt, a black-eyed character came out red-eyed; adding "black eyes"
+  fixed it without changing the rest. Very unusual characters (a black silhouette with white eyes)
+  need it most.
+- **Two characters need a card each.** Whole-image references of two different people get mixed up.
+- Use a clear, large image: it's read at up to 1 megapixel.
+- It carries looks, not poses: your prompt still sets the scene.
 
 Each reference is kept as a copy in `outputs\stagehand references\`, and its path goes into
 the PNG info, so pasting the image (or a batch tab re-running it) brings the reference back.
-
-A character card in ADetailer keeps her face closer to the reference (and is ~3 s/image
-faster than a face pass without the adapter).
 
 It needs the base Anima (28 blocks); other sizes are skipped with a console message.
 
@@ -396,8 +403,7 @@ A prompt that already has `Character N:` lines uses those and ignores the cards.
 ```
 
 The image is base64 (a `data:` URL works too) or a file path on the machine Forge runs on.
-Type is `Character`, `Style` or `Character & Style` (recorded only: the UI no longer shows it,
-since it changed nothing but the starting strength); strength −1 to 2; fidelity 0 to 1. `for`
+Type is `Character`, `Style`, `Character & Style` or `Pose`; strength 0 to 2; fidelity 0 to 1. `for`
 is `Whole image` or `Character N` (N as in the character lines). The image's PNG info reports
 what was applied (`PR 1 strength: …`, `PR 1 for: Character 1`, `PR 1 hires: True`).
 

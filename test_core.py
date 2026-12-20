@@ -3,89 +3,88 @@
     venv\\Scripts\\python.exe extensions\\forge-stagehand\\test_core.py
 """
 
+import math
 import os
 
 import numpy as np
 import torch
 from PIL import Image
 
-from lib_stagehand.ip_adapter import (
-    AnimaIPAdapter,
-    IPReference,
-    IPSession,
-    flatten,
-    letterbox,
-    lora_patch_source,
-)
+from lib_stagehand.snapref import flatten
 
 
-def test_ip_session():
+def test_snapref():
+    from types import SimpleNamespace
+
+    from lib_stagehand.snapref import Reference, Session, merged_attention, modes, resize
+
+    # the merge equals one softmax over the image's keys and the references' biased keys
     torch.manual_seed(0)
-    adapter = AnimaIPAdapter(num_blocks=2, embed_dim=6, inner_dim=8)
-    q = torch.randn(4, 12, 2, 4)  # [batch, T*H*W, heads, dim] -- the block's own query
-    out = torch.randn(4, 1, 3, 4, 8)
-    emb = torch.randn(4, 1, 8)
-    options = {"cond_indices": [0, 1], "uncond_indices": [2, 3]}
-    tokens, other = torch.randn(1, 5, 6), torch.randn(1, 7, 6)
+    q, k, v = (torch.randn(3, 10, 2, 8) for _ in range(3))
+    refs = [(torch.randn(1, n, 2, 8), torch.randn(1, n, 2, 8)) for n in (6, 5)]
+    rows = [0, 2]
+    per_token = torch.rand(10).log().view(1, 1, -1, 1) + torch.tensor([0.0, -math.inf]).view(-1, 1, 1, 1)
+    groups = [(*refs[0], torch.tensor([0.3, -0.7]).view(-1, 1, 1, 1)), (*refs[1], per_token)]
 
-    def run(*refs, options=options, out=out):
-        session = IPSession(adapter, list(refs))
-        session.capture(0, q, options)
-        return session.apply(0, out, emb)
+    def naive():
+        out = torch.softmax(torch.einsum("bqhd,bkhd->bhqk", q, k) / 8**0.5, -1) @ v.transpose(1, 2)
+        for i, row in enumerate(rows):
+            keys = torch.cat([k[row]] + [g[0][0] for g in groups])
+            values = torch.cat([v[row]] + [g[1][0] for g in groups])
+            logits = torch.einsum("qhd,khd->hqk", q[row], keys) / 8**0.5
+            bias = [torch.zeros(10, 10)] + [g[2].expand(2, 1, 10, g[0].shape[1])[i, 0] for g in groups]
+            out[row] = torch.softmax(logits + torch.cat(bias, 1), -1) @ values.transpose(0, 1)
+        return out.transpose(1, 2).reshape(3, 10, 16)
 
-    full = run(IPReference(tokens, 1.0, 0.0))
-    # fidelity 1: only the positive rows move; the negative pass never sees the reference
-    assert not torch.allclose(full[:2], out[:2]) and torch.equal(full[2:], out[2:])
-    # strength is linear in the injected output, and 0 is exactly nothing
-    half = run(IPReference(tokens, 0.5, 0.0))
-    assert torch.allclose(half - out, (full - out) * 0.5, atol=1e-6)
-    assert torch.equal(run(IPReference(tokens, 0.0, 0.0)), out)
-    # an unknown batch layout is left untouched rather than guessed at
-    assert torch.equal(run(IPReference(tokens, 1.0, 0.0), options={**options, "uncond_indices": [2]}), out)
-    # fidelity 0: the negative pass sees it equally, so CFG stops amplifying it
-    both = run(IPReference(tokens, 1.0, 1.0))
-    assert torch.allclose(both[:2], full[:2]) and not torch.equal(both[2:], out[2:])
-    # two references add up rather than the later one winning
-    second = run(IPReference(other, 1.0, 0.0))
-    assert torch.allclose(run(IPReference(tokens, 1.0, 0.0), IPReference(other, 1.0, 0.0)) - out, (full - out) + (second - out), atol=1e-5)
-    # a block that captured nothing passes its output through
-    assert torch.equal(IPSession(adapter, []).apply(1, out, emb), out)
-    # Forge's Anima reference frames: T=2 in the block output, still one embedding frame
-    two = run(IPReference(tokens, 1.0, 0.0), out=torch.randn(4, 2, 3, 2, 8))
-    assert two.shape == (4, 2, 3, 2, 8)
+    assert torch.allclose(merged_attention(q, k, v, rows, groups), naive(), atol=1e-5)
+    if torch.cuda.is_available():  # the fused path, in the dtype it runs in
+        on = lambda x: x.to("cuda", torch.bfloat16)  # noqa: E731
+        fused = merged_attention(on(q), on(k), on(v), rows, [(on(a), on(b), c.cuda()) for a, b, c in groups])
+        assert torch.allclose(fused.float().cpu(), naive(), atol=0.06), (fused.float().cpu() - naive()).abs().max()
+
+    # each reference's share: its strength, its own fidelity on the negative rows, her region
+    session = Session(SimpleNamespace(branches={}, branches_for=lambda mode: ()), [], None)
+    regions = SimpleNamespace(numbers=[4], weights=lambda length, device, dtype: torch.tensor([[1.0, 0.5, 0.0], [0.0, 0.5, 1.0]]))
+    share = lambda ref, regions=regions: session.bias(ref, [0, 1], [0], regions, 3, q).exp()  # noqa: E731
+    assert torch.allclose(share(Reference(None, "cs", 0.5, 0.6)).flatten(), torch.tensor([0.5, 0.2]))
+    assert torch.equal(share(Reference(None, "cs", 1.0, 1.0)).flatten(), torch.tensor([1.0, 0.0]))
+    assert torch.allclose(share(Reference(None, "cs", 1.0, 1.0, 4))[..., 0].squeeze(1), torch.tensor([[0.0, 0.5, 1.0], [0.0, 0.0, 0.0]]))
+    assert session.bias(Reference(None, "cs", target=2), [0], [0], regions, 3, q) is None  # she isn't in the image
+    assert session.bias(Reference(None, "cs", target=2), [0], [0], None, 3, q) is None
+
+    # two characters' references: the duo mode; one character's (from any angles), a style: its own
+    assert modes([("Character", 1), ("Character", 2), ("Style", None)]) == ["duo", "duo", "style"]
+    assert modes([("Character", 1), ("Character & Style", 1)]) == ["char", "cs"]
+    assert modes([("Character", None), ("Style", 2)]) == ["char", "style"]
+
+    assert resize(np.zeros((3000, 2000, 3), np.uint8)).shape == (1248, 832, 3)  # 1 MP at most, sides by 16
+    assert resize(np.zeros((500, 300, 3), np.uint8)).shape == (496, 288, 3)  # never enlarged
 
 
-def test_ip_target():
-    """A reference for one character goes only into her region, as Character Prompts weighs it."""
-    torch.manual_seed(0)
-    adapter = AnimaIPAdapter(num_blocks=1, embed_dim=6, inner_dim=8)
-    q = torch.randn(2, 12, 2, 4)
-    out = torch.randn(2, 1, 3, 4, 8)
-    emb = torch.randn(2, 1, 8)
-    options = {"cond_indices": [0], "uncond_indices": [1]}
-    tokens = torch.randn(1, 5, 6)
-    weights = torch.rand(3, 12)  # background, character 1, character 4
+def test_pose_first():
+    """A pose picture's session reads the first steps, then hands over and lets go of its memory."""
+    from types import SimpleNamespace
 
-    class Regions:
-        numbers = [1, 4]
+    from lib_stagehand.snapref import KEY, Reference, RoleSession, Session, pose_first
 
-        def weights(self, length, device, dtype):
-            return weights.to(device=device, dtype=dtype)
+    adapter = SimpleNamespace(branches={}, branches_for=lambda mode: (), ref_t=10)
+    pose = RoleSession(adapter, [Reference(None, "pose")], None)
+    frame, rows, columns = pose._place(Reference(None, "pose"), (2, 4), (4, 4))  # stretched over the image
+    assert (frame, rows.tolist(), columns.tolist()) == (20, [0.5, 2.5], [0.0, 1.0, 2.0, 3.0])
+    frame, rows, columns = pose._place(Reference(None, "character"), (2, 2), (4, 6))  # centered on it
+    assert (frame, rows.tolist(), columns.tolist()) == (10, [1, 2], [2, 3])
+    assert [x if isinstance(x, int) else x.tolist() for x in Session(adapter, [], None)._place(None, (2, 2), (4, 6))] == [10, [1, 2], [2, 3]]
 
-    def run(target, regions=Regions()):
-        session = IPSession(adapter, [IPReference(tokens, 1.0, 0.0, target)])
-        session.capture(0, q, options, regions)
-        return session.apply(0, out, emb)
-
-    full = run(None) - out
-    # the injected output is linear in the IP attention, so masking it scales each token
-    mine = run(4) - out
-    assert torch.allclose(mine, full * weights[2].view(1, 1, 3, 4, 1), atol=1e-6)
-    assert torch.allclose(run(1) - out, full * weights[1].view(1, 1, 3, 4, 1), atol=1e-6)
-    # no such character, or no regions at all: nothing
-    assert torch.equal(run(2), out) and torch.equal(run(1, regions=None), out)
-    # a whole-image reference ignores the regions
-    assert torch.equal(run(None, regions=None), run(None))
+    seen, patched = [], {}
+    unet = SimpleNamespace(get_model_object=lambda name: lambda x, t, c, transformer_options=None: seen.append(transformer_options),
+                           add_object_patch=patched.__setitem__)
+    step, then = [0], object()
+    pose_first(unet, pose, then, lambda: step[0] < 2)
+    for step[0] in range(4):
+        pose.cache["kv"] = "read"
+        patched["diffusion_model.forward"](None, None, None, transformer_options={"other": 1, KEY: "whoever was patched in last"})
+        assert bool(pose.cache) == (step[0] < 2)
+    assert [o[KEY] for o in seen] == [pose, pose, then, then] and all(o["other"] == 1 for o in seen)
 
 
 def test_reference_args():
@@ -125,35 +124,6 @@ def test_reference_args():
         os.remove(kept)
 
 
-def test_kv_projected_once():
-    adapter = AnimaIPAdapter(num_blocks=1, embed_dim=6, inner_dim=8)
-    session = IPSession(adapter, [IPReference(torch.randn(1, 5, 6), 1.0, 0.0)])
-    q = torch.randn(2, 12, 2, 4)
-    for _ in range(3):  # three sampling steps
-        session.capture(0, q, {"cond_indices": [0], "uncond_indices": [1]})
-        session.apply(0, torch.randn(2, 1, 3, 4, 8), torch.randn(2, 1, 8))
-    assert len(session.kv) == 1 and not session.pending
-    session.clear()
-    assert not session.kv
-
-
-def test_lora_patch_source():
-    lora = {
-        "blocks.0.cross_attn.q_proj.lora_A.weight": torch.zeros(4, 8),
-        "blocks.0.cross_attn.q_proj.lora_B.weight": torch.zeros(8, 4),
-        "blocks.0.mlp.layer1.lora_A.weight": torch.zeros(4, 8),
-        "blocks.0.mlp.layer1.lora_B.weight": torch.zeros(16, 4),
-    }
-    source, to_load = lora_patch_source(lora, 4.0)
-    # every module the checkpoint trained is targeted -- not just cross_attn
-    assert to_load == {
-        "blocks.0.cross_attn.q_proj": "diffusion_model.blocks.0.cross_attn.q_proj.weight",
-        "blocks.0.mlp.layer1": "diffusion_model.blocks.0.mlp.layer1.weight",
-    }
-    assert source["blocks.0.mlp.layer1.alpha"].item() == 4.0
-    assert "blocks.0.mlp.layer1.alpha" not in lora_patch_source(lora, None)[0]
-
-
 def test_flatten():
     # transparency becomes white, not the black a plain RGB conversion gives
     assert (flatten(np.zeros((4, 4, 4), np.uint8)) == 255).all()
@@ -169,15 +139,6 @@ def test_flatten():
     assert (flatten(pal) == 255).all()
     rgb = np.random.randint(0, 255, (5, 7, 3), dtype=np.uint8)
     assert (flatten(rgb) == rgb).all()
-
-
-def test_letterbox():
-    wide = np.full((100, 400, 3), 200, np.uint8)
-    out = letterbox(wide)
-    assert out.shape == (512, 512, 3)
-    # centred, padded with black above and below, content untouched in the middle
-    assert out[:150].max() == 0 and out[-150:].max() == 0 and out[256, 256].tolist() == [200, 200, 200]
-    assert out.flags.writeable  # torch.from_numpy warns on read-only arrays
 
 
 def test_markers():
@@ -622,7 +583,7 @@ def test_grid_points():
 def test_has_image():
     import numpy as np
 
-    from lib_stagehand.ip_adapter import has_image
+    from lib_stagehand.snapref import has_image
 
     # a UI upload is an array; comparing it to "" raised and silently disabled every reference
     assert has_image(np.zeros((4, 4, 4), np.uint8))

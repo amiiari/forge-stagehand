@@ -1,12 +1,10 @@
 """Precise Reference — NovelAI-style reference images for Anima, in Forge Neo.
 
-Runs the trained Anima IP-Adapter (LuciferTC/Anima-IP-Adapter, "Character_Reference"):
-SigLIP2 encodes the reference and every DiT block gets an extra cross-attention onto it.
-lib_stagehand/ip_adapter.py holds the port; NOTES.md has the A/B results that
-picked it over the training-free reference-attention method this extension started with.
-
-Anima's attention is wrapped once, for this and Character Prompts, in
-lib_stagehand/anima_hooks.py; the adapter and encoder live in adapter_runtime.py.
+Runs SnapRef v3 (0ppxnhximxr/snapref-v3): Anima reads each reference itself, once, and the
+image's self-attention then reads what it made of it at every step. lib_stagehand/snapref.py
+holds the port, adapter_runtime.py the loaded adapter; NOTES.md has the blind test that picked
+it over the IP-Adapter this used before. A Pose card runs a second adapter, Role Ref KV, for the
+first part of the steps (POSE_STEPS).
 """
 
 from __future__ import annotations
@@ -15,7 +13,6 @@ import hashlib
 import json
 import os
 import re
-import uuid
 from pathlib import Path
 
 import gradio as gr
@@ -24,39 +21,39 @@ from PIL import Image
 
 from modules import script_callbacks, scripts, shared
 from modules.paths_internal import data_path
+from modules.prompt_parser import SdConditioning
 
-from backend.args import dynamic_args
-from backend.patcher.lora import load_lora
+from lib_stagehand import adapter_runtime, anima_hooks, snapref
+from lib_stagehand.snapref import flatten, has_image, image_key
 
-from lib_stagehand import adapter_runtime, anima_hooks
-from lib_stagehand.ip_adapter import IPReference, IPSession, flatten, has_image, image_key, lora_patch_source
-
-anima_hooks.install()
-
-# NovelAI's three types. The adapter has one mode, and the A/B grids found no setting that
-# separates a character from its art style: a type changed nothing but the starting Strength,
-# so the UI no longer shows it. Kept as an arg and in the PNG info for API callers.
-REFERENCE_TYPES = ("Character", "Style", "Character & Style")
+# NovelAI's three types, each a mode of the adapter (snapref.modes), and a pose picture.
+REFERENCE_TYPES = ("Character", "Style", "Character & Style", "Pose")
+POSE_STEPS = 0.5  # the share of the steps a pose picture is read for (blind-tested against 0.3: NOTES.md)
+POSE_MEGAPIXELS = 0.5625  # what Role Ref KV was trained on
 # For people who've never used NovelAI: collapsed under the panel's title until asked for.
 HELP = """<details class="nai-help"><summary>How to use</summary><div>
-<p>A reference copies a <b>look</b> from an image: a character (face, hair, outfit) or an art style. Not a pose or a
-layout: your prompt still sets the scene.</p>
+<p>A reference copies a <b>look</b> from an image: a character (face, hair, outfit) or an art style. Or, with the
+type <b>Pose</b>, only the pose. Your prompt still sets the scene.</p>
 <ol>
 <li><b>A character's look:</b> add it in the <b>Reference</b> tab on her Character Prompts card. It goes only into
 her part of the image, so two characters each keep their own looks.</li>
 <li><b>For the whole image:</b> <b>+ Add reference</b> here. For an art style, or for your character if you describe
 her in the main prompt instead of a card. Everything here blends into one: two different characters here become one.</li>
-<li><b>Strength:</b> how much of the reference goes in. About 1 for a character, about 0.5 for an art style (at 1 it
-copies the whole artwork). 0 turns it off; below 0 pushes away from it.</li>
-<li><b>Fidelity:</b> how closely it's copied. Higher: a closer copy. Lower: your prompt (pose, outfit) wins more.
-0.6 by default.</li>
+<li><b>Type:</b> <i>Character</i> copies who it is, and your prompt decides the art style. <i>Style</i> copies only how
+it's drawn. <i>Character &amp; Style</i> copies both. <i>Pose</i> copies the pose and the camera angle, not who's in
+it. It works with just your prompt or next to a character's own reference, and it doesn't need ControlNet on top.
+Describe the pose in the prompt too. First pass only.</li>
+<li><b>Still describe the character</b> in the prompt, above all small things like the <b>eye color</b>: the
+reference does the rest.</li>
+<li><b>Strength:</b> how much the reference counts. 1 is normal, 0 turns it off.</li>
+<li><b>Fidelity:</b> 1 is normal. Lower it if the reference overrules something in your prompt.</li>
 <li><b>Also use in Hires fix / ADetailer:</b> a reference normally guides only the first pass, the one that draws
 the picture; Hires fix and ADetailer then refine it without the reference, which looked best in testing. Tick one to
 keep the reference in that pass too, e.g. ADetailer when a face drifts away from the reference. A character's
 reference only goes to her own face.</li>
 </ol>
-<p>Clean images on plain backgrounds work best: a busy or dark background gets copied into the picture. With 3-4
-references, lower each one's Strength. Up to 4 references in all, e.g. one character from a few angles. Anima only.</p>
+<p>Use a clear, large image (about 1 megapixel). Up to 4 references in all, e.g. one character from a few angles; each
+one adds a little time and memory. Anima only.</p>
 </div></details>"""
 
 # Cards are pre-built and revealed by "+": Gradio can't add components at runtime.
@@ -243,7 +240,7 @@ def _add_card(shown):
     return [shown] + [gr.update(visible=v) for v in shown] + targets
 
 
-EMPTY = (None, "Character", 1.0, 0.6, TARGETS[0], False, False)  # a fresh card's fields
+EMPTY = (None, "Character", 1.0, 1.0, TARGETS[0], False, False)  # a fresh card's fields
 
 
 def _act(text, shown, *values):
@@ -341,7 +338,7 @@ class PreciseReference(scripts.Script):
                 gr.HTML('<div class="nai-section">References</div>', elem_classes=["nai-title-cell"])
                 # the old panel-wide "also in ADetailer": kept as an arg for API callers, now per card
                 in_adetailer = gr.Checkbox(value=False, visible=False)
-                gr.HTML('<span class="nai-hint">for the whole image: a style, or a character described in the main prompt. '
+                gr.HTML('<span class="nai-hint">for the whole image: a style, a pose, or a character described in the main prompt. '
                         "A character card's own go in its Reference tab</span>", elem_classes=["nai-title-cell"])
                 gr.HTML("", elem_classes=["nai-spacer"])  # pushes the add button to the right
                 add = gr.Button("+ Add reference", elem_classes=["nai-add"], min_width=40, scale=0)
@@ -373,16 +370,16 @@ class PreciseReference(scripts.Script):
                         with gr.Column(scale=3, min_width=220):
                             with gr.Row(elem_classes=["nai-card-head", "nai-ref-head"]):
                                 kind = gr.Dropdown(list(REFERENCE_TYPES), value="Character", show_label=False, container=False,
-                                                   elem_id=f"nai_{tab}_pr{i + 1}_type", elem_classes=["nai-hidden"])
+                                                   elem_id=f"nai_{tab}_pr{i + 1}_type", elem_classes=["nai-ref-type"], scale=0, min_width=180)
                                 # "Whole image" or "Character N": stagehand.js shows it in her card's Reference tab
                                 target = gr.Textbox(value=TARGETS[0], show_label=False, container=False,
                                                     elem_id=f"nai_{tab}_pr{i + 1}_for", elem_classes=["nai-hidden", "nai-ref-for"])
                                 gr.HTML("", elem_classes=["nai-spacer"])
                                 remove = gr.Button("🗑", elem_classes=["nai-icon", "nai-remove-ref"], min_width=36, scale=0)
-                            strength = gr.Slider(label="Strength", info="how much goes in: ~1 for a character, ~0.5 for a style", minimum=-1.0, maximum=2.0, step=0.01, value=1.0)
-                            fidelity = gr.Slider(label="Fidelity", info="how closely it's copied: lower lets the prompt change more", minimum=0.0, maximum=1.0, step=0.01, value=0.6)
+                            strength = gr.Slider(label="Strength", info="how much the reference counts: 1 is normal, 0 is off", minimum=0.0, maximum=2.0, step=0.01, value=1.0)
+                            fidelity = gr.Slider(label="Fidelity", info="1 is normal: lower it if the reference overrules your prompt", minimum=0.0, maximum=1.0, step=0.01, value=1.0)
                             # off: only the first pass uses it (best in the blind test); one line, see style.css
-                            with gr.Row(elem_classes=["nai-ref-passes"]):
+                            with gr.Row(elem_classes=["nai-ref-passes"]) as passes:
                                 gr.HTML('<span class="nai-hint">Also use in:</span>', elem_classes=["nai-ref-passes-label"])
                                 hires = gr.Checkbox(value=False, label="Hires fix", elem_id=f"nai_{tab}_pr{i + 1}_hires", elem_classes=["nai-auto", "nai-ref-hires"], scale=0, min_width=0)
                                 adetailer = gr.Checkbox(value=False, label="ADetailer (faces)", elem_id=f"nai_{tab}_pr{i + 1}_adetailer", elem_classes=["nai-auto", "nai-ref-adetailer"], scale=0, min_width=0)
@@ -390,6 +387,8 @@ class PreciseReference(scripts.Script):
                 buttons.append(remove)
 
                 remove.click(fn=_remover(i), inputs=[shown], outputs=[shown, card, image, kind, strength, fidelity, target, hires, adetailer], show_progress=False)
+                # a pose picture has neither
+                kind.change(fn=lambda k: [gr.update(visible=k != "Pose")] * 2, inputs=[kind], outputs=[fidelity, passes], show_progress=False)
                 image.change(fn=_revealer(i), inputs=[image, shown], outputs=[shown, card], show_progress=False)
 
                 fields = [image, kind, strength, fidelity]
@@ -441,7 +440,7 @@ class PreciseReference(scripts.Script):
         return args + [False, True] + extras if found else None
 
     def process_before_every_sampling(self, p, *args, **kwargs):
-        # the previous pass's reference K/V (~224 MB each on the GPU) is done with
+        # the previous pass's reference K/V (~0.9 GB each on the GPU) is done with
         for old in getattr(p, "_pr_sessions", []):
             old.clear()
         p._pr_sessions = []
@@ -452,26 +451,41 @@ class PreciseReference(scripts.Script):
         overrides = getattr(p, "_pr_xyz", None) or getattr(getattr(p, "scripts", None), "_pr_xyz", None) or {}
         # A copied p (XYZ cells) shares extra_generation_params: start from a clean slate.
         p.extra_generation_params.pop("PR in ADetailer", None)
+        p.extra_generation_params.pop("PR engine", None)
         for i in range(MAX_REFS):
             for key in INFOTEXT:
                 p.extra_generation_params.pop(f"PR {i + 1} {key}", None)
 
         unet = p.sd_model.forge_objects.unet
-        blocks = anima_hooks.tag_blocks(getattr(unet.model, "diffusion_model", None))
+        blocks = anima_hooks.hook_blocks(getattr(unet.model, "diffusion_model", None))
         if not blocks:
             print("[Precise Reference] the adapter is trained for Anima only; this checkpoint isn't Anima -- skipping.")
             return
         try:
-            adapter, lora, metadata = adapter_runtime.adapter()
+            adapter = adapter_runtime.adapter()
         except FileNotFoundError as e:  # one line and a note in the image info, not a traceback per image
             print(f"[Precise Reference] {e}")
             p.comment(f"Precise Reference skipped: {e}")
             return
-        if len(blocks) != len(adapter.blocks):
-            # e.g. the 40-block anima29B: same width, so it would run until block 28 indexed
-            # past the adapter and killed the generation mid-sampling
-            print(f"[Precise Reference] the adapter has weights for {len(adapter.blocks)} blocks; this checkpoint has {len(blocks)} -- skipping.")
+        if len(blocks) != adapter.blocks:  # e.g. the 40-block anima29B
+            print(f"[Precise Reference] the adapter has weights for {adapter.blocks} blocks; this checkpoint has {len(blocks)} -- skipping.")
             return
+
+        role = None
+        if any(card[1] == "Pose" and has_image(card[0]) for card in cards):
+            reason = None
+            if getattr(p, "inpaint_full_res", False) and getattr(p, "image_mask", None) is not None:
+                reason = "a pose picture is for the whole image, and this inpaints only the masked part"
+            else:
+                try:
+                    role = adapter_runtime.pose_adapter()
+                except FileNotFoundError as e:
+                    reason = str(e)
+            if reason and not getattr(p, "_ad_inner", False):  # (ADetailer's passes sit it out anyway)
+                print(f"[Precise Reference] Pose skipped: {reason}")
+                p.comment(f"Precise Reference: Pose skipped: {reason}")
+            if role is None:
+                cards = [(None, *card[1:]) if card[1] == "Pose" else card for card in cards]
 
         # Which pass this is: the first, the hires fix's (Batch Hires-Fix runs only that one),
         # or one of ADetailer's faces -- which hands over every script when its "only selected
@@ -484,12 +498,14 @@ class PreciseReference(scripts.Script):
         # Encode every card before recording any: one that fails must not leave the
         # infotext claiming references that were never applied. Every card in use is
         # recorded, also on a pass it sits out, so the image keeps all of them.
-        references, used, applied = [], [], []
+        used, applied = [], []
         for i, (source, kind, strength, fidelity, target, in_hires, in_adetailer) in enumerate(cards):
             image = _as_array(source)
             strength = float(overrides.get(f"{i}:strength", strength))
             fidelity = min(max(float(overrides.get(f"{i}:fidelity", fidelity)), 0.0), 1.0)
-            if image is None or strength == 0.0:  # negative is meaningful (push away); zero is not
+            if kind == "Pose":  # it fits the whole picture, not a face crop; and the first pass settles the pose
+                fidelity, in_hires, in_adetailer = 1.0, False, False
+            if image is None or strength <= 0.0:  # (older images could have a negative one, which SnapRef can't do)
                 continue
             try:
                 path = _keep(image)
@@ -507,12 +523,9 @@ class PreciseReference(scripts.Script):
                     print(f"[Precise Reference] {note}")
                     p.comment(f"Precise Reference: {note}")
                 continue
-            # Fidelity is how much CFG amplifies the reference: at 1 only the positive pass
-            # sees it (hardest to override with the prompt), at 0 both passes do. A face
-            # crop is all one character's, so there it goes everywhere.
-            tokens = adapter_runtime.reference_tokens(image)
-            references.append(IPReference(tokens, strength, strength * (1.0 - fidelity), None if inner else target))
-            applied.append((kind, strength, fidelity, target))
+            # Fidelity: at 1 only the positive pass reads the reference, at 0 both passes do, so
+            # CFG stops amplifying it. A face crop is all one character's: there it goes everywhere.
+            applied.append((image, kind, strength, fidelity, None if inner else target))
         if not used:
             return
 
@@ -531,32 +544,40 @@ class PreciseReference(scripts.Script):
                 p.extra_generation_params[f"PR {i + 1} for"] = f"Character {target}"
             p.extra_generation_params[f"PR {i + 1} hires"] = in_hires
             p.extra_generation_params[f"PR {i + 1} ADetailer"] = in_adetailer
-        if not references:
+        if not applied:
             return
 
-        unet = unet.clone()
-        # The checkpoint's LoRA covers self_attn, cross_attn and mlp; all of it is loaded.
-        # (Without it the adapter copies the reference's pose -- see NOTES.md.)
-        alpha = metadata.get("lora_alpha")
-        source, to_load = lora_patch_source(lora, float(alpha) if alpha else None)
-        patches, _ = load_lora(source, to_load)
-        base_uuid = unet.patches_uuid
-        loaded = unet.add_patches(filename=adapter_runtime.ADAPTER_FILE, patches=patches, strength_patch=1.0, online_mode=dynamic_args.online_lora)
-        if len(loaded) != len(patches):
-            print(f"[Precise Reference] adapter LoRA matched only {len(loaded)} of {len(patches)} keys")
-        # add_patches mints a fresh uuid, so Forge re-patched the whole model every
-        # generation (~1.6 s). The same base weights + the same adapter LoRA are the same
-        # patch set, so derive the id from exactly those and let Forge keep them patched.
-        unet.patches_uuid = uuid.uuid5(base_uuid, adapter_runtime.ADAPTER_FILE)
-
-        session = IPSession(adapter, references)
-        unet.add_extra_model_patcher_during_sampling(adapter_runtime.patcher(unet, adapter))
-        unet.set_transformer_option(anima_hooks.IP_KEY, session)
-        p.sd_model.forge_objects.unet = unet
-        p._pr_sessions = [session]
         where = "ADetailer" if inner else "hires" if hr else "first pass"
+        poses = [card for card in applied if card[1] == "Pose"]
+        looks = [card for card in applied if card[1] != "Pose"]
+        # pasted images from before "PR engine" were the IP-Adapter's
+        p.extra_generation_params["PR engine"] = " + ".join(["SnapRef v3"] * bool(looks) + ["Role Ref KV v3.1"] * bool(poses))
+        vae = p.sd_model.forge_objects.vae
+
+        def references(cards, modes, *megapixels):
+            return [snapref.Reference(adapter_runtime.reference_latent(image, vae, *megapixels), mode, strength, fidelity, target)
+                    for (image, _, strength, fidelity, target), mode in zip(cards, modes)]
+
+        session = None
+        if looks:
+            context = p.sd_model.get_learned_conditioning(SdConditioning([""], is_negative_prompt=True))[0]
+            modes = snapref.modes([(kind, target) for _, kind, _, _, target in looks])
+            session = snapref.Session(adapter, references(looks, modes), context, anima_hooks.REGIONS_KEY)
+            unet = session.patch(unet)
+            p._pr_sessions.append(session)
+        if poses:
+            # The pose, with the characters' own references, decides the first part of the steps; then
+            # the looks take over, better at faces and style.
+            cast = [card for card in looks if card[1] != "Style"] + poses
+            pose = snapref.RoleSession(role, references(cast, ["pose" if card[1] == "Pose" else "character" for card in cast], POSE_MEGAPIXELS),
+                                       role.context, anima_hooks.REGIONS_KEY)
+            state = shared.state
+            unet = snapref.pose_first(pose.patch(unet), pose, session, lambda: state.sampling_step < POSE_STEPS * state.sampling_steps)
+            p._pr_sessions.append(pose)
+        p.sd_model.forge_objects.unet = unet
         print(f"[Precise Reference] {where}: " + ", ".join(
-            f"{k} {s:+.2f} fid {f:.2f}" + (f" -> Character {t}" if t is not None else "") for k, s, f, t in applied))
+            f"{kind} {strength:.2f} fid {fidelity:.2f}" + (f" -> Character {target}" if target is not None else "")
+            for _, kind, strength, fidelity, target in applied))
 
     def postprocess_batch(self, p, *args, **kwargs):
         # each batch's sampling is over (ADetailer, which runs after this, makes its own)

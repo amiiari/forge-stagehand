@@ -94,7 +94,7 @@ round on every seed, swap the two cards (&uarr; &darr;): some poses have a side 
 The model also tends to give the passive role (carried, lying down) to the softer-looking outfit, which no card
 order fixes: re-roll.</li>
 <li><b>Reference</b> tab: images of this character to copy her look from (Precise Reference). Used only in her
-part of the image, so each character keeps her own look; the References help explains Strength and Fidelity.</li>
+part of the image, so each character keeps her own look; the References help explains the Type, Strength and Fidelity.</li>
 <li><b>Overlap %</b> (beside the name): where two characters' places overlap, they split it in proportion (70 vs 30
 gives 70/30); 50 each by default. <b>Face</b> (ADetailer, in &#8943;): leave it on <i>auto</i>, and each face gets
 repainted with its own character's prompt. Pick "Nth from left" only if a face got the wrong character.</li>
@@ -1188,7 +1188,7 @@ class CharacterPrompts(scripts.Script):
             return
         unet = p.sd_model.forge_objects.unet
         diffusion_model = getattr(unet.model, "diffusion_model", None)
-        if not anima_hooks.tag_blocks(diffusion_model):
+        if not anima_hooks.hook_blocks(diffusion_model):
             print("[Character Prompts] regional prompting is implemented for Anima only -- characters ignored.")
             return
 
