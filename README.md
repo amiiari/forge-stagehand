@@ -286,12 +286,17 @@ Drop an image in, then:
   own part of the image.
 - **Pose**: copies the pose and the camera angle, not who's in the picture. It works with just your
   prompt or next to a character's own reference; describe the pose in the prompt too. It's read for the
-  first half of the steps; then the prompt and the other references finish the faces and the style. In
-  blind tests it did as well as depth + silhouette ControlNet or better. With two characters, use both
-  together: that clearly won. With one, adding ControlNet made no difference overall. The picture is stretched
-  over the whole image, so give it about the same shape; on a character's card only her part follows
-  it. First pass only, and not when inpainting only the masked part. Without a character's reference
-  it can bring colors along.
+  first half of the steps; then the prompt and the other references finish the faces and the style.
+  First pass only, and not when inpainting only the masked part.
+  - **+ Add pose** adds one for the whole image.
+  - **Match size: W × H** shows when the image has another shape than the picture, which is stretched over
+    the whole image. It sets the picture's shape at about the same number of pixels (txt2img).
+  - With characters placed by **boxes**, the picture shows behind each one's box: drag the box onto her.
+  - **Depth ControlNet** (on, shown with two or more characters) also runs a depth ControlNet on the picture: with
+    two people that won the blind test. It needs `anima-lllite-depth-1.safetensors` in `models\ControlNet`,
+    leaves your ControlNet units alone, and is skipped while one of them is on. With one character, ControlNet
+    made no difference overall.
+  - On one character's card, the picture is still stretched over the whole image, and only her part follows it.
 - **Strength**: how much the reference counts. 1 is normal, 0 ignores the card.
 - **Fidelity**: 1 is normal. Lower it if the reference overrules something in your prompt.
 - **Also use in: Hires fix / ADetailer (faces)**: keep the reference in that pass too. Off (the
@@ -308,7 +313,7 @@ Tips:
   need it most.
 - **Two characters need a card each.** Whole-image references of two different people get mixed up.
 - Use a clear, large image: it's read at up to 1 megapixel.
-- It carries looks, not poses: your prompt still sets the scene.
+- Character and Style carry looks, not poses: that's what Pose is for.
 
 Each reference is kept as a copy in `outputs\stagehand references\`, and its path goes into
 the PNG info, so pasting the image (or a batch tab re-running it) brings the reference back.
@@ -398,7 +403,8 @@ A prompt that already has `Character N:` lines uses those and ignores the cards.
     "Character 1", true, true,                     // card 1: for, in Hires fix, in ADetailer
     "Whole image", false, false,                   // cards 2-4
     "Whole image", false, false,
-    "Whole image", false, false
+    "Whole image", false, false,
+    true, true, true, true                         // cards 1-4: a Pose card's depth ControlNet with 2+ characters
 ]}}
 ```
 
@@ -407,8 +413,8 @@ Type is `Character`, `Style`, `Character & Style` or `Pose`; strength 0 to 2; fi
 is `Whole image` or `Character N` (N as in the character lines). The image's PNG info reports
 what was applied (`PR 1 strength: …`, `PR 1 for: Character 1`, `PR 1 hires: True`).
 
-An arg list without the last twelve values (written before they existed) still works: Forge
-fills them with the defaults (whole image, neither pass), and the old ADetailer flag, when
+An arg list without the last values (written before they existed) still works: Forge
+fills them with the defaults (whole image, neither pass, depth on), and the old ADetailer flag, when
 true, still puts every card in ADetailer.
 
 ### Transparent

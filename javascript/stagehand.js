@@ -13,7 +13,8 @@
 // - Reset / Switch / the two surface toggles in the Characters header; Ctrl+Z / Ctrl+Y undo
 //   and redo position and card changes (outside text boxes);
 // - a card's name box searches the presets; its ⋯ opens the row with the less used controls;
-// - Precise Reference's cards for a character live in her card's Reference tab.
+// - Precise Reference's cards for a character live in her card's Reference tab; a Pose card's
+//   picture shows behind the boxes it applies to, and "Match size" gives the image its shape.
 (() => {
     const TABS = [["txt2img", "t2i"], ["img2img", "i2i"]];
     const MAX = 10;
@@ -79,6 +80,74 @@
         let count = 0;
         for (let n = 1; n <= 4; n++) if (el(`nai_${id}_pr${n}_image`)?.querySelector("img")) count++;
         return count;
+    }
+
+    // ------------------------------------------------------------------ pose pictures
+    // The Pose cards in use: {card, img, n}, n the character it's for (null: the whole image)
+    function poses(id) {
+        if (!featureOn(id, "pr")) return [];
+        return [1, 2, 3, 4].map((i) => ({
+            card: el(`nai_${id}_pr${i}`), img: el(`nai_${id}_pr${i}_image`)?.querySelector("img"),
+            kind: field(`nai_${id}_pr${i}_type`)?.value, n: refOwner(field(`nai_${id}_pr${i}_for`)?.value),
+        })).filter((c) => c.kind === "Pose" && shownCard(c.card));
+    }
+
+    // the one for the whole image: the first with a picture in it (precise_reference.py's rule)
+    const wholePose = (all) => all.find((c) => !c.n && c.img) || all.find((c) => !c.n);
+
+    // The size with the picture's shape nearest to today's pixel count, in the size sliders' steps;
+    // null when the image has that shape already.
+    const fitShape = (shape) => Math.min(Math.max(shape, 0.56), 1.78); // what Anima draws well
+    function matchSize(shape, w, h, step) {
+        shape = fitShape(shape);
+        let best = null;
+        for (let a = step; a <= 2048; a += step) {
+            for (const b of [Math.floor(a / shape / step) * step, Math.ceil(a / shape / step) * step]) {
+                const area = Math.abs(Math.log((a * b) / (w * h)));
+                if (!b || b > 2048 || area > 0.1) continue;
+                const off = Math.abs(Math.log(a / b / shape)) + area / 10;
+                if (!best || off < best.off) best = {w: a, h: b, off};
+            }
+        }
+        return best && Math.abs(Math.log(w / h / shape)) > 0.04 && (best.w !== w || best.h !== h) ? best : null;
+    }
+
+    // A Pose card's own controls: Match size (the picture is stretched over the whole image), and
+    // the depth option where it does something: a whole-image pose with two or more characters.
+    function poseCards(id) {
+        const all = poses(id);
+        const many = characters(id).length > 1;
+        for (let i = 1; i <= 4; i++) {
+            const card = el(`nai_${id}_pr${i}`);
+            const pose = all.find((c) => c.card === card);
+            card?.classList.toggle("nai-pose", !!pose);
+            card?.classList.toggle("nai-pose-depth", !!pose && !pose.n && many && pose === wholePose(all));
+            const head = card?.querySelector(".nai-ref-head");
+            if (!head || id !== "t2i") continue; // img2img: the input image sets the shape
+            let button = head.querySelector(".nai-match");
+            if (!button) {
+                button = Object.assign(document.createElement("button"), {type: "button", className: "nai-match"});
+                button.addEventListener("click", () => {
+                    track(id);
+                    const [w, h] = button.dataset.size.split(" ");
+                    setValue(sizeOf(id, "width"), w);
+                    setValue(sizeOf(id, "height"), h);
+                });
+                head.querySelector(".nai-ref-type").after(button);
+            }
+            const step = Number(el("txt2img_width")?.querySelector("input[type=range]")?.step) || 64;
+            const first = pose && (pose.n || pose === wholePose(all));
+            const shape = first && pose.img?.naturalWidth ? pose.img.naturalWidth / pose.img.naturalHeight : 0;
+            const to = shape && matchSize(shape, Number(sizeOf(id, "width")?.value) || 1024, Number(sizeOf(id, "height")?.value) || 1024, step);
+            // past what an image can be: matched as far as it goes, it's still squashed
+            const note = shape && Math.abs(Math.log(shape / fitShape(shape))) > 0.04 ? `Too ${shape > 1 ? "wide" : "tall"}: crop the picture` : "";
+            button.style.display = to || note ? "" : "none";
+            button.disabled = !to;
+            if (to) button.dataset.size = `${to.w} ${to.h}`;
+            setText(button, to ? `Match size: ${to.w} × ${to.h}` : note);
+        }
+        const add = el(`nai_${id}_pr`)?.querySelector(".nai-add-pose");
+        if (add) add.style.display = all.some((c) => !c.n) ? "none" : ""; // two would land on each other
     }
 
     // ------------------------------------------------------------------ the fold-out
@@ -373,6 +442,7 @@
     // The output-image overlay and each card's small canvas draw the same places; a drag on any
     // of them sets `live`, and every surface redraws from it, so they move together.
     const tabOf = (id) => TABS.find(([, i]) => i === id)[0];
+    const sizeOf = (id, side) => el(`${tabOf(id)}_${side}`)?.querySelector("input[type=number]");
     const aspectOf = (id) => (parseFloat(field(`${tabOf(id)}_width`)?.value) || 1024) / (parseFloat(field(`${tabOf(id)}_height`)?.value) || 1024);
 
     // a character's places as shapes -- boxes [x0, y0, x1, y1], or grid points [x, y] (cell
@@ -648,6 +718,7 @@
         const aspect = aspectOf(id);
         const [w, h] = aspect >= 1 ? [MINI, MINI / aspect] : [MINI * aspect, MINI];
         const canvases = open && toggledOn(id, "canvases");
+        const posed = canvases ? poses(id).filter((c) => c.img) : [];
         for (let n = 1; n <= MAX; n++) {
             const card = el(`nai_${id}_char${n}`);
             if (!card) continue;
@@ -676,8 +747,28 @@
             if (mini.style.width !== `${w}px` || mini.style.height !== `${h}px`) Object.assign(mini.style, {width: `${w}px`, height: `${h}px`});
             card.style.setProperty("--nai-mini-w", `${w}px`);
             card.style.setProperty("--nai-mini-h", `${h}px`);
+            fitText(id, n, h);
             drawSurface(mini, id, chars, grid, n);
+            // the pose picture behind her box, stretched like the model gets it: drag the box onto her
+            const src = (posed.find((c) => c.n === n) || posed.find((c) => !c.n))?.img.src;
+            let back = mini.querySelector(":scope > .nai-mini-pose");
+            if (!src) back?.remove();
+            else if (!back) mini.prepend((back = Object.assign(new Image(), {className: "nai-mini-pose", alt: "", draggable: false})));
+            if (src && back.src !== src) back.src = src;
         }
+    }
+
+    // Gradio sizes a prompt box to its text only while someone types in it: do it for a preset, a
+    // paste and another map height too. A box someone dragged to a size keeps it until then.
+    function fitText(id, n, h) {
+        const area = field(`nai_${id}_char${n}_prompt`);
+        if (!area?.offsetParent) return;
+        const key = `${h}|${area.value}`;
+        if (area.dataset.fit === key) return;
+        area.dataset.fit = key;
+        if (document.activeElement === area) return;
+        area.style.height = "";
+        if (area.scrollHeight > area.clientHeight) area.style.height = `${Math.min(area.scrollHeight + 2, 400)}px`;
     }
 
     // ------------------------------------------------------------------ Reset, Switch, toggles
@@ -773,6 +864,7 @@
         }
         // who each reference is for: reordering cards moves their references along
         out["pr.targets"] = JSON.stringify(refTargets(id));
+        out.size = ["width", "height"].map((side) => sizeOf(id, side)?.value).join(" "); // Match size
         return out;
     }
 
@@ -817,6 +909,7 @@
 
     function restore(id, values) {
         if ("pr.targets" in values) prAction(id, {op: "targets", values: JSON.parse(values["pr.targets"])});
+        if ("size" in values) values.size.split(" ").forEach((v, i) => setValue(sizeOf(id, ["width", "height"][i]), v));
         const state = {...snapshot(id), ...values};
         const cards = [];
         for (let n = 1; n <= MAX; n++) {
@@ -833,7 +926,8 @@
         const entry = (back ? h.undo : h.redo).pop();
         if (!entry) return false;
         (back ? h.redo : h.undo).push(entry);
-        restore(id, back ? entry.before : entry.after);
+        if (entry.run) entry.run[back ? 0 : 1]();
+        else restore(id, back ? entry.before : entry.after);
         return true;
     }
 
@@ -891,6 +985,20 @@
         }, true);
     }
 
+    // + Add pose / + Add reference: undone by removing that card (a picture dropped in it goes with it)
+    function trackRefs(id) {
+        el(`nai_${id}_pr`)?.addEventListener("click", (e) => {
+            const add = e.target.closest?.(".nai-add");
+            if (!add || !e.isTrusted) return; // not the redo's own click
+            const card = [1, 2, 3, 4].map((i) => el(`nai_${id}_pr${i}`)).find((c) => !shownCard(c)); // the one it opens
+            if (!card) return;
+            settle(id, true);
+            const h = hist(id);
+            h.undo.push({run: [() => shownCard(card) && card.querySelector(".nai-remove-ref").click(), () => add.click()]});
+            h.redo = [];
+        }, true);
+    }
+
     // ------------------------------------------------------------------ references on the cards
     const shownCard = (node) => !!node && getComputedStyle(node).display !== "none";
     const refTargets = (id) => [1, 2, 3, 4].map((i) => field(`nai_${id}_pr${i}_for`)?.value ?? "Whole image");
@@ -933,8 +1041,15 @@
             const slot = on && shownCard(owner) ? owner.querySelector(".nai-ref-slot") : null;
             if (slot && card.parentElement !== slot) slot.appendChild(card);
             if (!slot && card.previousSibling !== homes[`${id}${i}`]) homes[`${id}${i}`].after(card);
-            const note = n && !slot ? `for Character ${n}, who isn't in the image: skipped` : "";
+            const note = n && !slot ? `for Character ${n}, who isn't in the image: skipped`
+                : n && field(`nai_${id}_pr${i}_type`)?.value === "Pose" ? "Stretched over the whole image. Only her box follows it."
+                : poses(id).some((c) => !c.n && c.img && c.card === card && c.card !== wholePose(poses(id)).card) ? "Only one pose for the whole image. This one is skipped." : "";
             if (card.dataset.orphan !== note) card.dataset.orphan = note;
+        }
+        // "her look is copied" isn't what a tab with only a pose in it does
+        for (const hint of el(`nai_${id}_chars`)?.querySelectorAll(".nai-ref-tab-hint") || []) {
+            const cards = [...(hint.closest(".nai-ref-tab, .tabitem")?.querySelectorAll(".nai-ref-slot > .nai-ref-card") || [])].filter(shownCard);
+            hint.style.display = cards.length && cards.every((c) => field(`${c.id}_type`)?.value === "Pose") ? "none" : "";
         }
     }
 
@@ -1057,6 +1172,11 @@
             ".nai-add-place": "Another place for this character (the same card in each): multi-angle sheets, complex compositions. × on a place (or click it and press Delete) removes it",
             ".nai-remove": "Delete this character",
             ".nai-remove-ref": "Remove this reference",
+            ".nai-ref-strength": "How much the reference counts: 1 is normal, 0 is off",
+            ".nai-ref-fidelity": "1 is normal. Lower it if the reference overrules your prompt",
+            ".nai-ref-depth": "Helps two or more characters hold the pose (it won the blind test). Skipped while you have ControlNet on yourself",
+            ".nai-match": "The pose picture is stretched over the whole image: this gives the image the picture's shape",
+            ".nai-add-pose": "A picture whose pose and camera angle to copy",
             ".nai-ref-hires": "Keep this reference while Hires fix redraws the image. Off (default): only the first pass uses it, which looked best in testing",
             ".nai-ref-adetailer": "Keep this reference while ADetailer repaints faces, e.g. when a face drifts from the reference. A character's reference goes only to her own face",
             [`#nai_${id}_chars_manual`]: "Boxes: drag and resize a box per character. Grid: a 5x5 grid, a dot where each character's head goes",
@@ -1077,6 +1197,7 @@
             splitOnPaste(tab, id);
             tools(id);
             trackCards(id);
+            trackRefs(id);
             el(`nai_${id}_chars_manual`)?.querySelectorAll("input[type=radio]").forEach((radio) => {
                 radio.addEventListener("change", () => radio.checked && convert(id, radio.value));
             });
@@ -1096,6 +1217,7 @@
                 unmerge(tab, id);
                 sync(id);
                 placeRefs(id);
+                poseCards(id);
                 render(tab, id);
                 presetSearch(id);
                 cardBadges(id);

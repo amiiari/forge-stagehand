@@ -372,6 +372,14 @@ scenes won:
 - **Two characters are different** (8 poses, prompt and boxes only, no references): both together won 6 of 8.
   Pairs: 7 - 0 against ControlNet, 5 - 2 against the Pose card, and the Pose card 1 - 0 (1 same) against
   ControlNet. Looks still bled between the two in the thumbs up and dragging poses, whatever the method.
+  "ControlNet" was depth alone in 5 of the 8 (no silhouette could be made of touching people): there both
+  together beat the Pose card 3 - 1. So the Pose card runs depth only (`pose_depth.py`), from 2 characters on.
+  The boxes were placed by hand on the people, which is why the picture now shows behind them.
+- Two traps in running ControlNet from here, both checked on real images (the card's depth is pixel-identical
+  to the same unit in the ControlNet section): the reference patches and the LLLite sit on the same layers, so
+  they must come off in order (`_release`), also after an image that died halfway; and the depth model is shared
+  with the ControlNet section, so it can't be loaded in inference mode (`pose_depth.apply`), or every depth
+  ControlNet fails until Forge restarts.
 - **Sideways and upside-down pictures** (5): the Pose card did better with the picture as it is (3 - 1, 1 both
   bad) than turned upright with the result turned back, so it has no turn button. ControlNet was the
   other way round (3 - 1 for turned upright, 1 same).

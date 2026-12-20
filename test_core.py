@@ -95,11 +95,12 @@ def test_reference_args():
     empty = ["", "Character", 1.0, 1.0]
     # current: 4 cards, old panel-wide ADetailer, on, then (for, hires, adetailer) per card
     now = card + empty * 3 + [False, True] + ["Character 2", True, False] + ["Whole image", False, False] * 3
-    assert pr._cards(now)[0] == ("img", "Character", 0.6, 0.75, 2, True, False)
-    assert pr._cards(now)[1][4:] == (None, False, False)
+    assert pr._cards(now)[0] == ("img", "Character", 0.6, 0.75, 2, True, False, True)
+    assert pr._cards(now)[1][4:] == (None, False, False, True)
+    assert [c[-1] for c in pr._cards(now + [False, True, False, True])] == [False, True, False, True]  # depth, after all of it
     # a list without them gets the defaults (as Forge's API pads it), the old panel flag still counts
-    assert pr._cards(card + empty * 3 + [True, True])[0][4:] == (None, False, True)
-    assert pr._cards(card + empty * 3 + [False, True])[0][4:] == (None, False, False)
+    assert pr._cards(card + empty * 3 + [True, True])[0][4:] == (None, False, True, True)
+    assert pr._cards(card + empty * 3 + [False, True])[0][4:] == (None, False, False, True)
     assert pr._target("Character 3") == 3 and pr._target(3) == 3
     assert pr._target("Whole image") is None and pr._target(True) is None and pr._target(None) is None
 
@@ -110,6 +111,10 @@ def test_reference_args():
     new = pr._fill_defaults({"PR 1 image": "x.png", "PR 1 hires": "False", "PR 1 ADetailer": "True", "PR 1 for": "Character 2"})
     assert (new["PR 1 hires"], new["PR 1 ADetailer"], new["PR 1 for"]) == ("False", "True", "Character 2")
 
+    # a pose from before the depth ControlNet ran without it; a fresh card has it on
+    pose = pr._fill_defaults({"PR 1 image": "x.png", "PR 1 type": "Pose"})
+    assert (pose["PR 1 depth"], pose["PR 2 depth"]) == ("False", "True")
+
     # re-run from PNG info (the batch tabs): the full current layout, the kept copy found again
     import tempfile
 
@@ -117,8 +122,8 @@ def test_reference_args():
         kept = f.name
     try:
         args = pr.PreciseReference().args_from_infotext({"PR 1 image": kept, "PR 1 strength": "0.6", "PR 1 for": "Character 2", "PR 1 hires": "True", "PR 1 ADetailer": "False"})
-        assert len(args) == pr.MAX_REFS * (pr.CARD_FIELDS + pr.EXTRA_FIELDS) + 2
-        assert pr._cards(args)[0] == (kept, "Character", 0.6, 1.0, 2, True, False)
+        assert len(args) == pr.MAX_REFS * (pr.CARD_FIELDS + pr.EXTRA_FIELDS + 1) + 2
+        assert pr._cards(args)[0] == (kept, "Character", 0.6, 1.0, 2, True, False, True)
         assert pr.PreciseReference().args_from_infotext({"Steps": "30"}) is None
     finally:
         os.remove(kept)
@@ -427,8 +432,8 @@ def test_reference_actions():
         size = len(pr.EMPTY)
         return out[0], [tuple(out[5 + i * size : 5 + (i + 1) * size]) for i in range(pr.MAX_REFS)]
 
-    sally = ("s.png", "Character", 0.8, 0.6, "Character 1", True, False)
-    whole = ("w.png", "Character", 1.0, 1.0, "Whole image", False, False)
+    sally = ("s.png", "Character", 0.8, 0.6, "Character 1", True, False, False)
+    whole = ("w.png", "Character", 1.0, 1.0, "Whole image", False, False, True)
     empty = pr.EMPTY
     shown, cards = run({"op": "add", "n": 2}, [True, True, False, False], [sally, whole, empty, empty])
     assert shown == [True, True, True, False] and cards[2][4] == "Character 2" and cards[2][0] is None

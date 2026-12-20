@@ -19,11 +19,11 @@ import gradio as gr
 import numpy as np
 from PIL import Image
 
-from modules import script_callbacks, scripts, shared
+from modules import errors, script_callbacks, scripts, shared
 from modules.paths_internal import data_path
 from modules.prompt_parser import SdConditioning
 
-from lib_stagehand import adapter_runtime, anima_hooks, snapref
+from lib_stagehand import adapter_runtime, anima_hooks, pose_depth, snapref
 from lib_stagehand.snapref import flatten, has_image, image_key
 
 # NovelAI's three types, each a mode of the adapter (snapref.modes), and a pose picture.
@@ -32,28 +32,20 @@ POSE_STEPS = 0.5  # the share of the steps a pose picture is read for (blind-tes
 POSE_MEGAPIXELS = 0.5625  # what Role Ref KV was trained on
 # For people who've never used NovelAI: collapsed under the panel's title until asked for.
 HELP = """<details class="nai-help"><summary>How to use</summary><div>
-<p>A reference copies a <b>look</b> from an image: a character (face, hair, outfit) or an art style. Or, with the
-type <b>Pose</b>, only the pose. Your prompt still sets the scene.</p>
+<p>Copies something from a picture. Your prompt still sets the scene.</p>
 <ol>
-<li><b>A character's look:</b> add it in the <b>Reference</b> tab on her Character Prompts card. It goes only into
-her part of the image, so two characters each keep their own looks.</li>
-<li><b>For the whole image:</b> <b>+ Add reference</b> here. For an art style, or for your character if you describe
-her in the main prompt instead of a card. Everything here blends into one: two different characters here become one.</li>
-<li><b>Type:</b> <i>Character</i> copies who it is, and your prompt decides the art style. <i>Style</i> copies only how
-it's drawn. <i>Character &amp; Style</i> copies both. <i>Pose</i> copies the pose and the camera angle, not who's in
-it. It works with just your prompt or next to a character's own reference, and it doesn't need ControlNet on top.
-Describe the pose in the prompt too. First pass only.</li>
-<li><b>Still describe the character</b> in the prompt, above all small things like the <b>eye color</b>: the
-reference does the rest.</li>
-<li><b>Strength:</b> how much the reference counts. 1 is normal, 0 turns it off.</li>
-<li><b>Fidelity:</b> 1 is normal. Lower it if the reference overrules something in your prompt.</li>
-<li><b>Also use in Hires fix / ADetailer:</b> a reference normally guides only the first pass, the one that draws
-the picture; Hires fix and ADetailer then refine it without the reference, which looked best in testing. Tick one to
-keep the reference in that pass too, e.g. ADetailer when a face drifts away from the reference. A character's
-reference only goes to her own face.</li>
+<li><b>A pose:</b> <b>+ Add pose</b>. It copies the pose and camera angle, not the person. Describe the pose in the
+prompt too. <b>Match size</b> gives the image the picture's shape, so the pose isn't squashed.</li>
+<li><b>Two characters in a pose:</b> drag each one's box onto her in the picture. <b>Depth ControlNet</b> helps them
+hold it.</li>
+<li><b>A character's look:</b> the <b>Reference</b> tab on her card. It goes only into her part of the image.</li>
+<li><b>An art style</b>, or a character from the main prompt: <b>+ Add reference</b>. Two different characters here blend
+into one.</li>
+<li><b>Still describe the character</b>, above all the <b>eye color</b>.</li>
+<li><b>Also use in:</b> a reference only guides the first pass, which looked best in testing. Tick ADetailer if a face
+drifts away from it.</li>
 </ol>
-<p>Use a clear, large image (about 1 megapixel). Up to 4 references in all, e.g. one character from a few angles; each
-one adds a little time and memory. Anima only.</p>
+<p>Up to 4 pictures, about 1 megapixel each. Anima only.</p>
 </div></details>"""
 
 # Cards are pre-built and revealed by "+": Gradio can't add components at runtime.
@@ -61,8 +53,9 @@ MAX_REFS = 4
 CARD_FIELDS = 4  # image, type, strength, fidelity
 # per card, added after [cards..., ADetailer (the old panel-wide flag), on]: for, in Hires, in ADetailer
 EXTRA_FIELDS = 3
+# and after those, one per card: a Pose card's depth ControlNet with 2+ characters
 TARGETS = ["Whole image"] + [f"Character {n}" for n in range(1, 11)]  # Character Prompts' 10 cards
-INFOTEXT = ("image", "type", "strength", "fidelity", "for", "hires", "ADetailer")
+INFOTEXT = ("image", "type", "strength", "fidelity", "for", "hires", "ADetailer", "depth")
 
 
 def _target(value):
@@ -74,17 +67,18 @@ def _target(value):
 
 
 def _cards(args):
-    """Per card: (image, type, strength, fidelity, target, in Hires, in ADetailer). Forge's
+    """Per card: (image, type, strength, fidelity, target, in Hires, in ADetailer, depth). Forge's
     API pads an older caller's shorter list with the UI defaults (whole image, in neither
     pass); its panel-wide ADetailer flag, when set, still puts every card in ADetailer."""
     base = MAX_REFS * CARD_FIELDS
     legacy = len(args) > base and bool(args[base])
     extra = list(args[base + 2 :])
+    depth = extra[MAX_REFS * EXTRA_FIELDS :] + [True] * MAX_REFS
     out = []
     for i in range(MAX_REFS):
         more = extra[i * EXTRA_FIELDS : (i + 1) * EXTRA_FIELDS]
         target, hires, adetailer = more if len(more) == EXTRA_FIELDS else (None, False, False)
-        out.append(tuple(args[i * CARD_FIELDS : (i + 1) * CARD_FIELDS]) + (_target(target), bool(hires), bool(adetailer) or legacy))
+        out.append(tuple(args[i * CARD_FIELDS : (i + 1) * CARD_FIELDS]) + (_target(target), bool(hires), bool(adetailer) or legacy, bool(depth[i])))
     return out
 
 
@@ -153,6 +147,7 @@ def _fill_defaults(params):
         params.setdefault(f"PR {n} for", TARGETS[0])
         params.setdefault(f"PR {n} hires", "True" if old else "False")
         params.setdefault(f"PR {n} ADetailer", legacy if old else "False")
+        params.setdefault(f"PR {n} depth", "False" if params[f"PR {n} type"] == "Pose" else "True")  # a pose from before it existed
     return params
 
 
@@ -229,18 +224,23 @@ def _hook_adetailer() -> None:
         return
 
 
-def _add_card(shown):
-    """The panel's +: a whole-image card (a target an undo left on a hidden card is reset)."""
-    shown = list(shown)
-    targets = [gr.update()] * MAX_REFS
-    if False in shown:
-        i = shown.index(False)
-        shown[i] = True
-        targets[i] = TARGETS[0]
-    return [shown] + [gr.update(visible=v) for v in shown] + targets
+def _adder(kind):
+    """The panel's + buttons: a whole-image card (a target an undo left on a hidden card is reset)."""
+
+    def add(shown):
+        shown = list(shown)
+        targets, kinds = [gr.update()] * MAX_REFS, [gr.update()] * MAX_REFS
+        if False in shown:
+            i = shown.index(False)
+            shown[i], targets[i], kinds[i] = True, TARGETS[0], kind
+        else:
+            gr.Warning(f"All {MAX_REFS} references are in use. Remove one first.")
+        return [shown] + [gr.update(visible=v) for v in shown] + targets + kinds
+
+    return add
 
 
-EMPTY = (None, "Character", 1.0, 1.0, TARGETS[0], False, False)  # a fresh card's fields
+EMPTY = (None, "Character", 1.0, 1.0, TARGETS[0], False, False, True)  # a fresh card's fields
 
 
 def _act(text, shown, *values):
@@ -248,7 +248,7 @@ def _act(text, shown, *values):
     add n -- a new card for character n; drop n -- remove hers (her card was deleted);
     copy from to -- her references again for the duplicate, as many as fit; swap a b -- the
     cards were reordered; targets [...] -- an undo puts them back.
-    values: every card's (image, type, strength, fidelity, for, hires, ADetailer)."""
+    values: every card's (image, type, strength, fidelity, for, hires, ADetailer, depth)."""
     shown = list(shown)
     size = len(EMPTY)
     cards = [list(values[i * size : (i + 1) * size]) for i in range(MAX_REFS)]
@@ -309,6 +309,20 @@ def _revealer(i):
     return reveal
 
 
+def _release(p):
+    """Everything this puts on the model comes off: the references' patches, then the depth ControlNet.
+    Both sit on the same layers, and Forge puts back whatever it found there when it patched: patches
+    left on until the next image kept a ControlNet that was long gone, and every image after that failed
+    (or the ControlNet silently did nothing). Nothing else in Forge uses object patches."""
+    objects = getattr(p.sd_model, "forge_objects", None)
+    if objects is not None:
+        objects.unet.unpatch_model(unpatch_weights=False)
+    pose_depth.clear()
+    for session in getattr(p, "_pr_sessions", []):  # reference K/V, ~0.9 GB each on the GPU
+        session.clear()
+    p._pr_sessions = []
+
+
 class PreciseReference(scripts.Script):
     # javascript/stagehand.js moves the panel under the prompt boxes; a script
     # group would be left behind in the scripts column as an empty frame.
@@ -338,16 +352,18 @@ class PreciseReference(scripts.Script):
                 gr.HTML('<div class="nai-section">References</div>', elem_classes=["nai-title-cell"])
                 # the old panel-wide "also in ADetailer": kept as an arg for API callers, now per card
                 in_adetailer = gr.Checkbox(value=False, visible=False)
-                gr.HTML('<span class="nai-hint">for the whole image: a style, a pose, or a character described in the main prompt. '
-                        "A character card's own go in its Reference tab</span>", elem_classes=["nai-title-cell"])
+                gr.HTML('<span class="nai-hint">for the whole image</span>', elem_classes=["nai-title-cell"])
                 gr.HTML("", elem_classes=["nai-spacer"])  # pushes the add button to the right
-                add = gr.Button("+ Add reference", elem_classes=["nai-add"], min_width=40, scale=0)
+                add_pose = gr.Button("+ Add pose", elem_classes=["nai-add", "nai-add-pose"], min_width=40, scale=0)
+                add = gr.Button("+ Add reference", elem_classes=["nai-add", "nai-add-ref"], min_width=40, scale=0)
             shown = gr.State([False] * MAX_REFS)
             # a character card's add / delete / duplicate / reorder, from stagehand.js (_act)
             action = gr.Textbox(value="", elem_id=f"nai_{tab}_pr_action", elem_classes=["nai-hidden"], show_label=False, container=False)
             cards = []
-            buttons = [add]
+            buttons = [add, add_pose]
             extras = []
+            kinds = []
+            depths = []
             every = []  # each card's fields in _act's order
 
             for i in range(MAX_REFS):
@@ -371,13 +387,15 @@ class PreciseReference(scripts.Script):
                             with gr.Row(elem_classes=["nai-card-head", "nai-ref-head"]):
                                 kind = gr.Dropdown(list(REFERENCE_TYPES), value="Character", show_label=False, container=False,
                                                    elem_id=f"nai_{tab}_pr{i + 1}_type", elem_classes=["nai-ref-type"], scale=0, min_width=180)
+                                # stagehand.js puts "Match size" here, and shows depth on a whole-image pose with 2+ characters
+                                depth = gr.Checkbox(value=True, label="Depth ControlNet", elem_id=f"nai_{tab}_pr{i + 1}_depth", elem_classes=["nai-auto", "nai-ref-depth"], scale=0, min_width=0)
                                 # "Whole image" or "Character N": stagehand.js shows it in her card's Reference tab
                                 target = gr.Textbox(value=TARGETS[0], show_label=False, container=False,
                                                     elem_id=f"nai_{tab}_pr{i + 1}_for", elem_classes=["nai-hidden", "nai-ref-for"])
                                 gr.HTML("", elem_classes=["nai-spacer"])
                                 remove = gr.Button("🗑", elem_classes=["nai-icon", "nai-remove-ref"], min_width=36, scale=0)
-                            strength = gr.Slider(label="Strength", info="how much the reference counts: 1 is normal, 0 is off", minimum=0.0, maximum=2.0, step=0.01, value=1.0)
-                            fidelity = gr.Slider(label="Fidelity", info="1 is normal: lower it if the reference overrules your prompt", minimum=0.0, maximum=1.0, step=0.01, value=1.0)
+                            strength = gr.Slider(label="Strength", elem_classes=["nai-ref-strength"], minimum=0.0, maximum=2.0, step=0.01, value=1.0)
+                            fidelity = gr.Slider(label="Fidelity", elem_classes=["nai-ref-fidelity"], minimum=0.0, maximum=1.0, step=0.01, value=1.0)
                             # off: only the first pass uses it (best in the blind test); one line, see style.css
                             with gr.Row(elem_classes=["nai-ref-passes"]) as passes:
                                 gr.HTML('<span class="nai-hint">Also use in:</span>', elem_classes=["nai-ref-passes-label"])
@@ -386,7 +404,7 @@ class PreciseReference(scripts.Script):
                 cards.append(card)
                 buttons.append(remove)
 
-                remove.click(fn=_remover(i), inputs=[shown], outputs=[shown, card, image, kind, strength, fidelity, target, hires, adetailer], show_progress=False)
+                remove.click(fn=_remover(i), inputs=[shown], outputs=[shown, card, image, kind, strength, fidelity, target, hires, adetailer, depth], show_progress=False)
                 # a pose picture has neither
                 kind.change(fn=lambda k: [gr.update(visible=k != "Pose")] * 2, inputs=[kind], outputs=[fidelity, passes], show_progress=False)
                 image.change(fn=_revealer(i), inputs=[image, shown], outputs=[shown, card], show_progress=False)
@@ -394,7 +412,9 @@ class PreciseReference(scripts.Script):
                 fields = [image, kind, strength, fidelity]
                 components += fields
                 extras += [target, hires, adetailer]
-                every += [image, kind, strength, fidelity, target, hires, adetailer]
+                kinds.append(kind)
+                depths.append(depth)
+                every += [image, kind, strength, fidelity, target, hires, adetailer, depth]
                 infotext += [
                     (image, lambda params, n=i + 1: _pasted_image(params, n)),
                     (kind, f"PR {i + 1} type"),
@@ -403,13 +423,15 @@ class PreciseReference(scripts.Script):
                     (target, f"PR {i + 1} for"),
                     (hires, f"PR {i + 1} hires"),
                     (adetailer, f"PR {i + 1} ADetailer"),
+                    (depth, f"PR {i + 1} depth"),
                 ]
 
-            add.click(fn=_add_card, inputs=[shown], outputs=[shown] + cards + extras[::EXTRA_FIELDS], show_progress=False)
+            for button, kind in ((add, "Character"), (add_pose, "Pose")):
+                button.click(fn=_adder(kind), inputs=[shown], outputs=[shown] + cards + extras[::EXTRA_FIELDS] + kinds, show_progress=False)
             action.input(fn=_act, inputs=[action, shown] + every, outputs=[shown] + cards + every, show_progress=False)
             gr.HTML(HELP)
             components.append(in_adetailer)
-            for component in components + extras + buttons + [action]:
+            for component in components + extras + depths + buttons + [action]:
                 # ui-config.json keys come from a component's LABEL, so every card would
                 # collapse onto one entry -- and a saved entry overrides the code.
                 component.do_not_save_to_config = True
@@ -419,14 +441,14 @@ class PreciseReference(scripts.Script):
         self.infotext_fields = infotext
         self.paste_field_names = [label for _, label in infotext if isinstance(label, str)]
         # [4 x (image, type, strength, fidelity), ADetailer (old, panel-wide), on/off,
-        #  4 x (for, in Hires, in ADetailer)]: added fields go last
-        return components + [on] + extras
+        #  4 x (for, in Hires, in ADetailer), 4 x depth]: added fields go last
+        return components + [on] + extras + depths
 
     def args_from_infotext(self, params):
         """This script's args for re-running an image from its PNG info (the batch hires-fix
         tab calls this): its references come back from the kept copies. None if it had none."""
         params = _fill_defaults(dict(params))
-        args, extras, found = [], [], False
+        args, extras, depths, found = [], [], [], False
         for n in range(1, MAX_REFS + 1):
             path = params.get(f"PR {n} image")
             path = path if path and os.path.isfile(path) else None
@@ -437,12 +459,16 @@ class PreciseReference(scripts.Script):
                 strength, fidelity = 1.0, 1.0
             args += [path, params[f"PR {n} type"], strength, fidelity]
             extras += [params[f"PR {n} for"], str(params[f"PR {n} hires"]) == "True", str(params[f"PR {n} ADetailer"]) == "True"]
-        return args + [False, True] + extras if found else None
+            depths.append(str(params[f"PR {n} depth"]) == "True")
+        return args + [False, True] + extras + depths if found else None
+
+    def process(self, p, *args):
+        _release(p)  # what an interrupted or failed generation left
+
+    def before_hr(self, p, *args):
+        _release(p)  # the first pass's
 
     def process_before_every_sampling(self, p, *args, **kwargs):
-        # the previous pass's reference K/V (~0.9 GB each on the GPU) is done with
-        for old in getattr(p, "_pr_sessions", []):
-            old.clear()
         p._pr_sessions = []
         on = args[MAX_REFS * CARD_FIELDS + 1] if len(args) > MAX_REFS * CARD_FIELDS + 1 else True
         cards = _cards(args)
@@ -451,7 +477,8 @@ class PreciseReference(scripts.Script):
         overrides = getattr(p, "_pr_xyz", None) or getattr(getattr(p, "scripts", None), "_pr_xyz", None) or {}
         # A copied p (XYZ cells) shares extra_generation_params: start from a clean slate.
         p.extra_generation_params.pop("PR in ADetailer", None)
-        p.extra_generation_params.pop("PR engine", None)
+        if not getattr(p, "is_hr_pass", False):  # a hires fix keeps its first pass's: that's where a pose was used
+            p.extra_generation_params.pop("PR engine", None)
         for i in range(MAX_REFS):
             for key in INFOTEXT:
                 p.extra_generation_params.pop(f"PR {i + 1} {key}", None)
@@ -499,7 +526,8 @@ class PreciseReference(scripts.Script):
         # infotext claiming references that were never applied. Every card in use is
         # recorded, also on a pass it sits out, so the image keeps all of them.
         used, applied = [], []
-        for i, (source, kind, strength, fidelity, target, in_hires, in_adetailer) in enumerate(cards):
+        posed, pose_map = False, None  # a whole-image pose is in use; the picture for the depth ControlNet
+        for i, (source, kind, strength, fidelity, target, in_hires, in_adetailer, depth) in enumerate(cards):
             image = _as_array(source)
             strength = float(overrides.get(f"{i}:strength", strength))
             fidelity = min(max(float(overrides.get(f"{i}:fidelity", fidelity)), 0.0), 1.0)
@@ -523,6 +551,11 @@ class PreciseReference(scripts.Script):
                     print(f"[Precise Reference] {note}")
                     p.comment(f"Precise Reference: {note}")
                 continue
+            if kind == "Pose" and target is None:
+                if posed:  # they'd land on the same spot
+                    p.comment(f"Precise Reference: pose {i + 1} skipped: only one for the whole image")
+                    continue
+                posed, pose_map = True, image if depth else None
             # Fidelity: at 1 only the positive pass reads the reference, at 0 both passes do, so
             # CFG stops amplifying it. A face crop is all one character's: there it goes everywhere.
             applied.append((image, kind, strength, fidelity, None if inner else target))
@@ -544,6 +577,8 @@ class PreciseReference(scripts.Script):
                 p.extra_generation_params[f"PR {i + 1} for"] = f"Character {target}"
             p.extra_generation_params[f"PR {i + 1} hires"] = in_hires
             p.extra_generation_params[f"PR {i + 1} ADetailer"] = in_adetailer
+            if kind == "Pose":
+                p.extra_generation_params[f"PR {i + 1} depth"] = cards[i][-1]
         if not applied:
             return
 
@@ -551,7 +586,21 @@ class PreciseReference(scripts.Script):
         poses = [card for card in applied if card[1] == "Pose"]
         looks = [card for card in applied if card[1] != "Pose"]
         # pasted images from before "PR engine" were the IP-Adapter's
-        p.extra_generation_params["PR engine"] = " + ".join(["SnapRef v3"] * bool(looks) + ["Role Ref KV v3.1"] * bool(poses))
+        p.extra_generation_params.setdefault("PR engine", " + ".join(["SnapRef v3"] * bool(looks) + ["Role Ref KV v3.1"] * bool(poses)))
+        # Two or more characters hold a pose better with a depth ControlNet on top; one doesn't need it.
+        if pose_map is not None and len(numbers) > 1:
+            try:
+                reason = "ControlNet is already on" if pose_depth.users_own(p) else pose_depth.missing()
+                if not reason:
+                    pose_depth.apply(p, pose_map, **kwargs)
+                    p.extra_generation_params["PR engine"] += " + depth"
+            except Exception as e:  # the pose itself still applies
+                errors.report("[Precise Reference] depth ControlNet failed", exc_info=True)
+                reason = repr(e)
+            if reason:
+                print(f"[Precise Reference] depth skipped: {reason}")
+                p.comment(f"Precise Reference: depth skipped: {reason}")
+            unet = p.sd_model.forge_objects.unet
         vae = p.sd_model.forge_objects.vae
 
         def references(cards, modes, *megapixels):
@@ -581,9 +630,7 @@ class PreciseReference(scripts.Script):
 
     def postprocess_batch(self, p, *args, **kwargs):
         # each batch's sampling is over (ADetailer, which runs after this, makes its own)
-        self.postprocess(p, None)
+        _release(p)
 
     def postprocess(self, p, processed, *args):
-        # the session stays reachable from forge_objects until the next generation resets it
-        for session in getattr(p, "_pr_sessions", []):
-            session.clear()
+        _release(p)
