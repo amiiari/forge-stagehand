@@ -1176,7 +1176,10 @@ class CharacterPrompts(scripts.Script):
             return
         boxes = [info["boxes"][n] for n in info["numbers"]]
         start = batch_number * p.batch_size
-        x = info["x"] = _card_mode(_strength(args))  # read here: API override_settings are in effect by now
+        # read here: API override_settings are in effect by now. An API caller's own value (forge link's
+        # included) beats the slider's: Forge fills a caller's missing script args with the UI defaults
+        sent = "stagehand_cp_region_strength" in (getattr(p, "override_settings", None) or {})
+        x = info["x"] = _card_mode(None if sent else _strength(args))
         if x:
             p.extra_generation_params["Char cards"] = x["label"]
         for k in range(len(p.prompts)):
