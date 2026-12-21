@@ -292,8 +292,9 @@ Drop an image in, then:
   first half of the steps; then the prompt and the other references finish the faces and the style.
   First pass only, and not when inpainting only the masked part.
   - **+ Add pose** adds one for the whole image.
-  - **Match size: W × H** shows when the image has another shape than the picture, which is stretched over
-    the whole image. It sets the picture's shape at about the same number of pixels (txt2img).
+  - **Match size**: dropping, uploading or pasting a picture into a Pose card gives the image the picture's
+    shape (it's stretched over the whole image) at about the same number of pixels, txt2img only; Ctrl+Z
+    undoes it. Pasted PNG info keeps its own size. After you change the size, **Match size: W × H** does it again.
   - With characters placed by **boxes**, the picture shows behind each one's box: drag the box onto her.
   - **Depth ControlNet** (on, shown with two or more characters) also runs a depth ControlNet on the picture: with
     two people that won the blind test. It needs `anima-lllite-depth-1.safetensors` in `models\ControlNet`,

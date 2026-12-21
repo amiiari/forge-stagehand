@@ -317,8 +317,12 @@ async def check_pose(page, image):
     assert await page.wait(f"{kind}.value === 'Pose' && {hidden}", 10), "+ Add pose didn't make a Pose card (without Fidelity and the passes)"
     match = "gradioApp().querySelector('#nai_t2i_pr2 .nai-match')"
     size = "['width', 'height'].map(s => gradioApp().querySelector(`#txt2img_${s} input[type=number]`).value).join(' ')"
-    assert await page.wait(f"{match}?.textContent === 'Match size: 640 × 960' && {match}.style.display === ''", 10), \
-        f"a 2:3 picture on a 768x768 image: {await page.js(match + '?.textContent')!r}"
+    # a dropped pose picture sets the size by itself; Ctrl+Z gives the old one back, and the button
+    assert await page.wait(f"{size} === '640 960' && {match}.style.display === 'none'", 10), \
+        f"a 2:3 picture on a 768x768 image wasn't matched by itself: {await page.js(size)}"
+    await key(page, "z")
+    assert await page.wait(f"{size} === '768 768' && {match}?.textContent === 'Match size: 640 × 960' && {match}.style.display === ''", 10), \
+        f"Ctrl+Z after the automatic Match size: {await page.js(size)}, {await page.js(match + '?.textContent')!r}"
     await page.js(f"{match}.click()")
     assert await page.wait(f"{size} === '640 960' && {match}.style.display === 'none'", 10), f"Match size: {await page.js(size)}"
     await page.type("#txt2img_prompt textarea", "1girl, solo, park")

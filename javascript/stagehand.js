@@ -145,6 +145,13 @@
             button.disabled = !to;
             if (to) button.dataset.size = `${to.w} ${to.h}`;
             setText(button, to ? `Match size: ${to.w} × ${to.h}` : note);
+            // a picture just dropped, uploaded or pasted into a Pose card sets the size by itself (Ctrl+Z
+            // undoes it); not a pasted PNG info, whose size is the image's own
+            const fresh = Date.now() - Number(card?.dataset.uploaded || 0) < 15000;
+            if (fresh && shape) {
+                delete card.dataset.uploaded;
+                if (to) button.click();
+            }
         }
         const add = el(`nai_${id}_pr`)?.querySelector(".nai-add-pose");
         if (add) add.style.display = all.some((c) => !c.n) ? "none" : ""; // two would land on each other
@@ -987,6 +994,12 @@
 
     // + Add pose / + Add reference: undone by removing that card (a picture dropped in it goes with it)
     function trackRefs(id) {
+        for (const kind of ["change", "drop", "paste"]) {
+            el(`nai_${id}_pr`)?.addEventListener(kind, (e) => {
+                const card = e.isTrusted && e.target.closest?.("[id$=_image]") && e.target.closest(".nai-ref-card");
+                if (card) card.dataset.uploaded = Date.now();
+            }, true);
+        }
         el(`nai_${id}_pr`)?.addEventListener("click", (e) => {
             const add = e.target.closest?.(".nai-add");
             if (!add || !e.isTrusted) return; // not the redo's own click
