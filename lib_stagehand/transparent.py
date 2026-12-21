@@ -56,6 +56,13 @@ def has_alpha(image: Image.Image | None) -> bool:
     return image is not None and image.mode == "RGBA" and image.getextrema()[-1][0] < 255
 
 
+def see_through(image: Image.Image | None) -> bool:
+    """A real part of it see-through (1% under half opaque): an edit of it comes back cut out
+    too. A few faint pixels (a soft eraser's edge) only get flattened, like any RGBA input:
+    cutting a background-only image would take nearly all of it away."""
+    return has_alpha(image) and (np.asarray(image.getchannel("A")) < 128).mean() >= 0.01
+
+
 def _input_size(image: Image.Image, keep_shape: bool) -> tuple[int, int]:
     """BiRefNet's input: its 1024x1024, or about as many pixels in the image's own shape."""
     if not keep_shape:
@@ -165,4 +172,9 @@ if __name__ == "__main__":
     assert not has_alpha(Image.new("RGB", (2, 2))) and not has_alpha(Image.new("RGBA", (2, 2), (0, 0, 0, 255)))
     assert has_alpha(Image.new("RGBA", (2, 2))) and has_alpha(rgba(Image.new("LA", (2, 2))))
     assert rgba(Image.new("L", (2, 2))).mode == "L"
+    faint = Image.new("RGBA", (100, 100), (9, 9, 9, 255))
+    faint.paste((9, 9, 9, 236), (0, 0, 1, 4))  # a soft eraser's edge: flattened, not cut
+    assert has_alpha(faint) and not see_through(faint)
+    faint.paste((0, 0, 0, 0), (50, 50, 60, 60))  # 1% of it see-through: cut
+    assert see_through(faint)
     print("transparent: ok")

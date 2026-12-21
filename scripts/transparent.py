@@ -98,12 +98,12 @@ class Transparent(scripts.Script):
         # before p.init(), which flattens the init images onto grey
         if getattr(p, "init_images", None):
             p.init_images = [transparent.rgba(i) for i in p.init_images]
-        auto = any(transparent.has_alpha(i) for i in getattr(p, "init_images", None) or [])
+        auto = any(transparent.see_through(i) for i in getattr(p, "init_images", None) or [])
         # txt2img's hires fix of a gallery image: Forge reads it as RGB, 4 channels would crash it
         first = getattr(p, "firstpass_image", None)
         if first is not None and transparent.has_alpha(transparent.rgba(first)):
+            auto = auto or transparent.see_through(transparent.rgba(first))
             p.firstpass_image = images.flatten(transparent.rgba(first), shared.opts.img2img_background_color)
-            auto = True
         # one p serves a whole img2img batch folder: set it per image, both ways
         if on or auto:
             p.extra_generation_params[LABEL] = True
