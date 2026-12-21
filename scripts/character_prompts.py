@@ -279,13 +279,22 @@ def _encode(p, texts, steps, hires_steps):
     return out
 
 
-def _card_mode():
-    """How cards are read (Settings > Stagehand), or {} for the old way (separate, full strength).
+def _strength(args):
+    """The Characters panel's card strength (the last arg), or None when a caller didn't send it."""
+    try:
+        return min(max(float(args[ARGS]), 0.0), 1.0)
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _card_mode(strength=None):
+    """How cards are read (Settings > Stagehand; strength: the panel's slider, which wins), or {}
+    for the old way (separate, full strength).
     "global": the main prompt Forge encodes carries every card too, so whatever isn't a
     region -- outside the boxes, under a region's partial strength -- is the one-prompt image."""
     opts = shared.opts
     x = {"one_pass": bool(getattr(opts, "stagehand_cp_one_pass", True)),
-         "strength": float(getattr(opts, "stagehand_cp_region_strength", 0.65))}
+         "strength": float(getattr(opts, "stagehand_cp_region_strength", 0.65) if strength is None else strength)}
     x["global"] = x["strength"] < 1
     x["whole"] = x["one_pass"] or x["global"]
     if not x["whole"]:
@@ -666,7 +675,10 @@ def _settings():
         ("stagehand_cp_one_pass", True, "Character Prompts: read each card together with the main prompt",
          gr.Checkbox, None),
         ("stagehand_cp_region_strength", 0.65, "Character Prompts: card strength (each character's area follows her card this much; "
-         "the rest is one prompt with every card)", gr.Slider, {"minimum": 0, "maximum": 1, "step": 0.05}),
+         "the rest is one prompt with every card; the Characters panel's slider sets it per image, this is its starting value "
+         "and what API callers get)", gr.Slider, {"minimum": 0, "maximum": 1, "step": 0.05}),
+        ("stagehand_pose_steps", 0.5, "Precise Reference: share of the steps a Pose card is read for",
+         gr.Slider, {"minimum": 0.1, "maximum": 1, "step": 0.05}),
     ):
         shared.opts.add_option(key, shared.OptionInfo(default, label, component, extra, section=("stagehand", "Stagehand")))
     shared.opts.add_option("stagehand_cp_lora", shared.OptionInfo(
@@ -922,6 +934,9 @@ class CharacterPrompts(scripts.Script):
                 # without a position stands in its default column either way (before_process).
                 auto = gr.Checkbox(value=True, label="AI's Choice", elem_id=f"nai_{tab}_chars_auto", elem_classes=["nai-hidden"])
                 manual = gr.Radio(list(MANUAL), value=MANUAL[0], show_label=False, container=False, elem_id=f"nai_{tab}_chars_manual", elem_classes=["nai-manual"], scale=0, min_width=160)
+                # how far each character's area follows her own card; the rest is one prompt with everyone in it
+                strength = gr.Slider(0, 1, value=float(getattr(shared.opts, "stagehand_cp_region_strength", 0.65)), step=0.05,
+                                     label="Card strength", elem_id=f"nai_{tab}_chars_strength", elem_classes=["nai-strength"], scale=0, min_width=200)
                 # Reset, Switch and the canvas toggles: stagehand.js builds them in here
                 gr.HTML("", elem_id=f"nai_{tab}_chars_tools", elem_classes=["nai-title-cell", "nai-tools"])
                 gr.HTML("", elem_classes=["nai-spacer"])  # pushes the add button to the right
@@ -1018,10 +1033,17 @@ class CharacterPrompts(scripts.Script):
         infotext.append((manual, "Char placement"))
         # pasting an image with characters switches the feature on
         infotext.append((on, "Char feature"))
+        # "Char cards: one pass; strength 0.85"; no strength there = 1 (only when the image had cards)
+        infotext.append((strength, lambda params: None if "Char cards" not in params else
+                         float((re.findall(r"strength ([\d.]+)", params["Char cards"]) or [1])[0])))
         self.infotext_fields = infotext
         self.paste_field_names = [key for _, key in infotext if isinstance(key, str)]
         # in LAYOUT's order: API callers written for the older layouts keep working
-        return _pack(auto, [fields[i * CARD_FIELDS : (i + 1) * CARD_FIELDS] for i in range(MAX_CHARS)], on, manual)
+        return _pack(auto, [fields[i * CARD_FIELDS : (i + 1) * CARD_FIELDS] for i in range(MAX_CHARS)], on, manual) + [strength]
+
+    def card_strength(self, *args):
+        """The slider's value in this job, or None (forge link forwards it as override_settings)."""
+        return _strength(args)
 
     # ------------------------------------------------------------------ processing
     def args_from_infotext(self, params):
@@ -1154,7 +1176,7 @@ class CharacterPrompts(scripts.Script):
             return
         boxes = [info["boxes"][n] for n in info["numbers"]]
         start = batch_number * p.batch_size
-        x = info["x"] = _card_mode()  # read here: API override_settings are in effect by now
+        x = info["x"] = _card_mode(_strength(args))  # read here: API override_settings are in effect by now
         if x:
             p.extra_generation_params["Char cards"] = x["label"]
         for k in range(len(p.prompts)):

@@ -67,7 +67,10 @@ Reference completely: its section and pill under the prompt, its paste handling,
 axes and its ADetailer hook. Character Prompts is unaffected.
 
 **Character Prompts: read each card together with the main prompt**, **card strength**: how
-cards are read (see NOTES.md, "The card look"). **LoRAs typed in a card**: Masked (the default)
+cards are read (see NOTES.md, "The card look"). Card strength is also a slider at the top of the
+Characters panel, per image: this setting is where it starts. Higher keeps each character to her
+own card; lower blends in one prompt with everyone. **Share of the steps a Pose card is read for**
+(0.5, blind-tested). **LoRAs typed in a card**: Masked (the default)
 or Separate pass (only her), or Whole image (every character gets them, Forge's usual; see
 "Works with" below). All three can be set per API request with `override_settings`.
 
@@ -428,7 +431,7 @@ img2img with a transparent `init_images` image needs nothing: it stays transpare
 ### Per request
 
 `override_settings` takes Stagehand's settings: `stagehand_cp_one_pass` (true/false),
-`stagehand_cp_region_strength` (0–1) and `stagehand_cp_lora` (`"Whole image"`, `"Masked"` or
+`stagehand_cp_region_strength` (0–1), `stagehand_pose_steps` (0.1–1) and `stagehand_cp_lora` (`"Whole image"`, `"Masked"` or
 `"Separate pass"`). ADetailer's per-character faces work over the API too,
 whenever its prompt is `[PROMPT]` or empty.
 

@@ -114,8 +114,10 @@ async def check_characters(page, tmp):
     await page.type("#txt2img_prompt textarea", "2girls, park")
     await page.type("#nai_t2i_char1_prompt textarea", CHAR1)
     await page.type("#nai_t2i_char2_prompt textarea", CHAR2)
+    await page.type("#nai_t2i_chars_strength input[type=number]", "0.85")
     info = await page.generate()
     assert f"Character 1: {CHAR1}" in info and f"Character 2: {CHAR2}" in info, f"characters missing from the PNG info:\n{info}"
+    assert "strength 0.85" in info, f"the Card strength slider didn't reach the image:\n{info}"
     # Tag Autocomplete (when installed) only finds the main boxes; stagehand.js hands it the
     # cards', which follow its txt2img and negative prompt settings like the main boxes
     if await page.js("typeof addAutocompleteToArea === 'function' && !!window.TAC_CFG?.activeIn?.txt2img"):
@@ -242,7 +244,9 @@ async def check_paste(page, info):
         "pasted PNG info didn't refill the cards"
     prompt = await page.js("gradioApp().querySelector('#txt2img_prompt textarea').value")
     assert "Character 1" not in prompt, f"the character lines stayed in the prompt: {prompt!r}"
-    print("ok  pasting PNG info splits the characters back into their cards")
+    assert await page.wait("+gradioApp().querySelector('#nai_t2i_chars_strength input[type=number]').value === 0.85", 10), \
+        "pasting didn't set the Card strength slider back"
+    print("ok  pasting PNG info splits the characters back into their cards, and sets Card strength")
 
 
 async def check_reference(page, image):
@@ -309,7 +313,7 @@ async def check_pose(page, image):
         assert await page.wait(f"!!gradioApp().querySelector('#nai_t2i_pr{n}_image input[type=file]')", 10), "+ didn't add a reference card"
         await page.upload(f"#nai_t2i_pr{n}_image input[type=file]", picture)
         assert await page.wait(f"!!gradioApp().querySelector('#nai_t2i_pr{n}_image img')", 20), "the reference never showed in its card"
-    assert not await page.js(hidden), "a Character card lost its passes"
+    assert not await page.js(hidden.replace("pr2", "pr1")), "a Character card lost its passes"
     assert await page.wait(f"{kind}.value === 'Pose' && {hidden}", 10), "+ Add pose didn't make a Pose card (without Fidelity and the passes)"
     match = "gradioApp().querySelector('#nai_t2i_pr2 .nai-match')"
     size = "['width', 'height'].map(s => gradioApp().querySelector(`#txt2img_${s} input[type=number]`).value).join(' ')"

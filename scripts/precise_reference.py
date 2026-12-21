@@ -621,7 +621,10 @@ class PreciseReference(scripts.Script):
             pose = snapref.RoleSession(role, references(cast, ["pose" if card[1] == "Pose" else "character" for card in cast], POSE_MEGAPIXELS),
                                        role.context, anima_hooks.REGIONS_KEY)
             state = shared.state
-            unet = snapref.pose_first(pose.patch(unet), pose, session, lambda: state.sampling_step < POSE_STEPS * state.sampling_steps)
+            steps = float(getattr(shared.opts, "stagehand_pose_steps", POSE_STEPS))
+            if steps != POSE_STEPS:
+                p.extra_generation_params["PR pose steps"] = steps
+            unet = snapref.pose_first(pose.patch(unet), pose, session, lambda: state.sampling_step < steps * state.sampling_steps)
             p._pr_sessions.append(pose)
         p.sd_model.forge_objects.unet = unet
         print(f"[Precise Reference] {where}: " + ", ".join(

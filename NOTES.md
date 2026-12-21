@@ -380,6 +380,16 @@ scenes won:
   they must come off in order (`_release`), also after an image that died halfway; and the depth model is shared
   with the ControlNet section, so it can't be loaded in inference mode (`pose_depth.apply`), or every depth
   ControlNet fails until Forge restarts.
+- **Mixed up looks with two characters** (2026-12-21, the same 12 scenes and seeds, prompt and boxes only), scenes won:
+  - each character's features as the other one's Undesired Content: 2, as it is 9 (1 both bad). Bleeding stayed.
+  - depth vs depth + silhouette (6 scenes): 2 - 3, 1 both bad. A tie, so depth only.
+  - card strength 1.0 / 0.65 / 0.85: 6 / 4 / 1; 1.0 vs 0.65 head to head 6 - 3. It varied by scene, so the
+    strength is a slider on the Characters panel now (Settings' value is its start and the API's default).
+  - the Pose card for 30% vs 50% of the steps: 5 - 5, 2 both bad. Stays at 50%
+    (`stagehand_pose_steps`, a setting so tests can change it).
+  - Most "white hair" notes were the characters' own prompts: Kira's says "colored tips, white hair", Amy's "the ends
+    of her hair are white", and the model reads that as a white head. What did leak: Hana's "forehead" onto Ruby
+    when Ruby stood inside Hana's box (giant and tiny).
 - **Sideways and upside-down pictures** (5): the Pose card did better with the picture as it is (3 - 1, 1 both
   bad) than turned upright with the result turned back, so it has no turn button. ControlNet was the
   other way round (3 - 1 for turned upright, 1 same).
