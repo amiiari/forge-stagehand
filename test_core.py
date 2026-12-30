@@ -13,6 +13,19 @@ from PIL import Image
 from lib_stagehand.snapref import flatten
 
 
+def test_at():
+    from lib_stagehand.characters import at
+
+    x = torch.arange(12).reshape(4, 3)
+    for rows in ([0], [0, 1], [2, 3], [1, 2, 3], [0, 2], [0, 1, 3]):
+        assert torch.equal(x[at(rows)], x[rows])
+        a, b = x.clone(), x.clone()
+        a[at(rows)] += 1
+        b[rows] += 1
+        assert torch.equal(a, b)
+    assert at([1, 2]) == slice(1, 3) and at((0, 2)) == [0, 2]
+
+
 def test_snapref():
     from types import SimpleNamespace
 
@@ -118,15 +131,31 @@ def test_reference_args():
     # re-run from PNG info (the batch tabs): the full current layout, the kept copy found again
     import tempfile
 
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
-        kept = f.name
+    pr.REFERENCE_DIR = tempfile.mkdtemp()
+    kept = os.path.realpath(os.path.join(pr.REFERENCE_DIR, "reference 0123456789ab.png"))
+    other = os.path.join(pr.REFERENCE_DIR, "secret.png")
+    from PIL import Image
+
+    for path in (kept, other):
+        Image.new("RGB", (4, 4)).save(path)
     try:
         args = pr.PreciseReference().args_from_infotext({"PR 1 image": kept, "PR 1 strength": "0.6", "PR 1 for": "Character 2", "PR 1 hires": "True", "PR 1 ADetailer": "False"})
         assert len(args) == pr.MAX_REFS * (pr.CARD_FIELDS + pr.EXTRA_FIELDS + 1) + 2
         assert pr._cards(args)[0] == (kept, "Character", 0.6, 1.0, 2, True, False, True)
         assert pr.PreciseReference().args_from_infotext({"Steps": "30"}) is None
+        # a PNG info can name any file: only the kept copies are opened, served or re-run
+        assert pr._kept(kept) == kept and pr._kept(other) is None and pr._kept(__file__) is None and pr._kept(None) is None
+        assert pr._kept(os.path.join(pr.REFERENCE_DIR, "..", os.path.basename(pr.REFERENCE_DIR), os.path.basename(kept))) == kept
+        assert pr.PreciseReference().args_from_infotext({"PR 1 image": other}) is None
+        assert pr._as_array(other) is None and pr._as_array(kept).shape[:2] == (4, 4)
+        assert pr._as_array(Image.new("RGB", (4, 4))).shape[:2] == (4, 4)  # the UI's PIL images as before
+        pasted = pr._pasted_image({"Steps": "30", "PR 1 image": other}, 1)
+        assert pr.gr.update.call_args.kwargs == {"value": None}, pasted
+        pr._pasted_image({"Steps": "30", "PR 1 image": kept}, 1)
+        assert pr.gr.update.call_args.kwargs == {"value": kept}
     finally:
-        os.remove(kept)
+        for path in (kept, other):
+            os.remove(path)
 
 
 def test_flatten():
@@ -442,7 +471,18 @@ def test_reference_actions():
     shown, cards = run({"op": "swap", "a": 1, "b": 2}, [True, True, True, False], [sally, whole, sally[:4] + ("Character 2",) + sally[5:], empty])
     assert [c[4] for c in cards[:3]] == ["Character 2", "Whole image", "Character 1"]
     shown, cards = run({"op": "drop", "n": 1}, [True, True, False, False], [sally, whole, empty, empty])
-    assert shown == [False, True, False, False] and cards[0] == empty and cards[1] == whole
+    # her card is hidden with its image kept (sent back as "unchanged"), and never used
+    gone = (sally[0],) + sally[1:4] + ("deleted Character 1",) + sally[5:]
+    assert shown == [False, True, False, False] and cards[0][1:] == gone[1:] and cards[1] == whole
+    assert pr._cards(list(gone[:4]) + list(empty[:4]) * 3 + [False, True, gone[4], True, False] + ["Whole image", False, False] * 3)[0][0] is None
+    # Ctrl+Z after the delete: the targets from before it show her card again, image and all; Ctrl+Y hides it again
+    shown, cards = run({"op": "targets", "values": ["Character 1", "Whole image", "Whole image", "Whole image"]}, [False, True, False, False], [gone, whole, empty, empty])
+    assert shown == [True, True, False, False] and cards[0] == sally
+    shown, cards = run({"op": "targets", "values": ["deleted Character 1", "Whole image", "Whole image", "Whole image"]}, [True, True, False, False], [sally, whole, empty, empty])
+    assert shown == [False, True, False, False] and cards[0][4] == "deleted Character 1"
+    # + Add reference on that slot: a fresh card, not her image
+    out = pr._adder("Pose")([False, True, False, False])
+    assert out[0] == [True, True, False, False] and tuple(out[5 : 5 + len(empty)]) == (None, "Pose") + empty[2:]
     # an undo puts targets back on shown cards only; a hidden card keeps a fresh one
     shown, cards = run({"op": "targets", "values": ["Character 4"] * 4}, [True, False, False, False], [sally, empty, empty, empty])
     assert [c[4] for c in cards[:2]] == ["Character 4", "Whole image"]
@@ -729,6 +769,84 @@ def test_region_lora():
 
     out = session.wrapper()(apply_model, {"input": None, "timestep": None, "c": {}})
     assert out[:, 0, 0, 0, 4].tolist() == [1.0, 2.0] and not out[:, 0, 0, 0, :4].any(), out
+
+
+def test_batch_rerun_args():
+    """The batch tabs keep args_from_infotext only when it is as long as ui()'s args (the strength included)."""
+    cp = _script_module()
+    script = cp.CharacterPrompts() if hasattr(cp, "CharacterPrompts") else next(
+        v() for v in vars(cp).values() if isinstance(v, type) and hasattr(v, "args_from_infotext"))
+    assert script.args_from_infotext({"Steps": "30"}) is None
+    args = script.args_from_infotext({"Char 2 ADetailer face": cp.FACES[1], "Char cards": "one pass; strength 0.85"})
+    assert len(args) == cp.ARGS + 1 and cp._strength(args) == 0.85
+    args = script.args_from_infotext({"Char 1 ADetailer face": cp.FACES[1]})
+    assert len(args) == cp.ARGS + 1 and cp._strength(args) is None   # no cards line: the panel's default
+
+
+def test_paste_layout():
+    """A paste brings back the layout the image was made with."""
+    from lib_stagehand.characters import read, show
+
+    cp = _script_module()
+    # Grid with every character in several cells: still Grid
+    params = {"Steps": "30", "Prompt": "2girls\n\nCharacter 1 at B3 + D3: girl\nCharacter 2 at B1 + D1: boy"}
+    cp._clear_on_paste("", params)
+    assert params["Char placement"] == "Grid" and params["Char 1 prompt"] == "girl", params
+    params = {"Steps": "30", "Prompt": "2girls\n\nCharacter 1 at 0.000 0.000 0.400 1.000 + 0.600 0.000 1.000 1.000: girl"}
+    cp._clear_on_paste("", params)
+    assert params["Char placement"] == "Boxes"
+    # a character whose text came out empty (a card that was only a LoRA tag) took a column:
+    # her line is written, and the lines stay in the prompts, where before_process keeps her
+    text = show("2girls, <lora:x:1>", [(1, "", None, "girl"), (2, "Mei", None, "")], empty=True)
+    assert text == "2girls, <lora:x:1>\n\nCharacter 1: girl\nCharacter 2 (Mei):", text
+    assert read(text)[1][2] == {"name": "Mei", "box": "", "share": 50, "text": ""}
+    assert show("b", [(2, "", None, "")]) == "b"  # Undesired Content: an empty one stays out
+    params = {"Steps": "30", "Prompt": text, "Negative prompt": "bad\n\nCharacter 1: hat"}
+    cp._clear_on_paste("", params)
+    assert params["Prompt"] == text and params["Negative prompt"] == "bad\n\nCharacter 1: hat" and params["Char 1 prompt"] == ""
+
+
+def test_card_strength_label():
+    """Every image with cards says its card strength; the slider left at its build-time value is the Setting."""
+    from types import SimpleNamespace
+
+    cp = _script_module()
+    script = cp.CharacterPrompts()
+    script._built_strength = 0.65
+
+    def label(one_pass, setting, slider, override=None):
+        cp.shared.opts = SimpleNamespace(stagehand_cp_one_pass=one_pass, stagehand_cp_region_strength=setting)
+        p = SimpleNamespace(_nai_chars={"numbers": [], "boxes": {}, "images": {}}, prompts=[], batch_size=1,
+                            extra_generation_params={}, override_settings=override or {})
+        script.process_batch(p, *([None] * cp.ARGS + [slider]))
+        return p.extra_generation_params["Char cards"]
+
+    assert label(False, 1.0, 1.0) == "strength 1"  # the old way: still written, so a paste sets 1
+    assert label(True, 1.0, 1.0) == "one pass; strength 1"
+    assert label(True, 0.8, 0.65) == "one pass; strength 0.8"  # a caller who didn't send it: the Setting as it is now
+    assert label(True, 0.8, 0.5) == "one pass; strength 0.5"
+    assert label(False, 0.8, 0.5, {"stagehand_cp_region_strength": 0.3}) == "strength 0.8"  # override_settings win
+
+
+def test_presets_concurrent_saves():
+    """Saves at the same time (Gradio runs listeners at once) all land."""
+    import tempfile
+    import threading
+
+    cp = _script_module()
+    real = cp.PRESETS, cp.SHARED
+    cp.PRESETS = cp.SHARED = os.path.join(tempfile.mkdtemp(), "presets.json")
+    try:
+        threads = [threading.Thread(target=cp._save_preset, args=(f"P{i}", "girl", "")) for i in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert set(cp._presets()) == {f"P{i}" for i in range(16)}, sorted(cp._presets())
+        assert os.listdir(os.path.dirname(cp.PRESETS)) == ["presets.json"]  # no temp file left
+        assert isinstance(cp._PRESETS_LOCK, type(threading.RLock()))
+    finally:
+        cp.PRESETS, cp.SHARED = real
 
 
 if __name__ == "__main__":

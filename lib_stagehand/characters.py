@@ -82,14 +82,15 @@ _LABEL = re.compile(rf"^Character (\d+)(?: \((.*?)\))?(?: at ((?:{_PLACE})(?: \+
 SHARE = 50
 
 
-def show(base: str, chars: list) -> str:
+def show(base: str, chars: list, empty=False) -> str:
     """The main prompt, then a line per character: chars = [(number, name, box text or
-    None, text[, share])], empty texts left out; the share only when it isn't SHARE."""
+    None, text[, share])], empty texts left out (empty: written too, "Character 2:"); the
+    share only when it isn't SHARE."""
     def share(rest):
         return f", share {int(rest[0])}%" if rest and rest[0] is not None and int(rest[0]) != SHARE else ""
 
-    lines = [f"Character {n}{f' ({name})' if name else ''}{f' at {box}' if box else ''}{share(rest)}: {text.strip()}"
-             for n, name, box, text, *rest in chars if text and text.strip()]
+    lines = [f"Character {n}{f' ({name})' if name else ''}{f' at {box}' if box else ''}{share(rest)}:{f' {text.strip()}' if text and text.strip() else ''}"
+             for n, name, box, text, *rest in chars if empty or (text and text.strip())]
     if not lines:
         return base
     return "\n\n".join(part for part in (base.rstrip(), "\n".join(lines)) if part)
@@ -283,6 +284,13 @@ def cat_schedules(a, b):
     return [(end, torch.cat([pick(a, end), pick(b, end)])) for end in ends]
 
 
+def at(rows):
+    """Batch rows (ascending) as an index. Neighbours, nearly always, become a slice: indexing by a list
+    makes the CPU wait for the GPU, several times per block, which cost 1.4 s per image with two characters."""
+    rows = list(rows)
+    return slice(rows[0], rows[-1] + 1) if rows == list(range(rows[0], rows[-1] + 1)) else rows
+
+
 def cross_kv(module, context):
     """k and v exactly as SelfCrossAttention.compute_qkv makes them for a cross-attention,
     without recomputing q (ControlLLLite's q_proj hook isn't called an extra time)."""
@@ -393,7 +401,7 @@ class RegionSession:
 
         step = self.step()
         images = len(self.images)
-        lengths = self._real_lengths(context, tuple(options.get("cond_indices") or ()) + (-1,) + tuple(options.get("uncond_indices") or ()))
+        lengths = None if self.whole else self._real_lengths(context, tuple(options.get("cond_indices") or ()) + (-1,) + tuple(options.get("uncond_indices") or ()))
         heads, dim = k.shape[-2], k.shape[-1]
         k_rows, v_rows = k.reshape(batch, -1, heads, dim), v.reshape(batch, -1, heads, dim)
         lora = options.get(region_lora.KEY)
@@ -419,10 +427,11 @@ class RegionSession:
             length = max(512, max(len(t) for t in keys))
             k_r = torch.stack([F.pad(t, (0, 0, 0, 0, 0, length - len(t))) for t in keys])
             v_r = torch.stack([F.pad(t, (0, 0, 0, 0, 0, length - len(t))) for t in values])
-            region = module.torch_attention_op(q[rows], k_r, v_r, transformer_options=options)
+            sel = at(rows)
+            region = module.torch_attention_op(q[sel], k_r, v_r, transformer_options=options)
             if out is None:
                 out = base.clone()
-            out[rows] += self.strength * weights[r][None, :, None] * (region - base[rows])
+            out[sel] += self.strength * weights[r][None, :, None] * (region - base[sel])
         return module.output_dropout(module.output_proj(base if out is None else out))
 
 

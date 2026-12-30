@@ -419,6 +419,12 @@ scenes won:
 First pass, RTX 5090, with / without: one reference at 768x1024 10-11 s / 7 s; two at 1024x1024 to
 1280x1024 16-22 s / 11-13 s. Each reference's keys and values take about 0.9 GB per megapixel while sampling.
 
+2026-12-27, 1024x1024, 30 steps, no preview, old -> new: one reference 10.9 -> 8.2 s, two characters with a
+reference each 16.3 -> 11.5, two characters 7.9 -> 6.6 (pixel-identical). PyTorch for Windows has no flash attention, so
+`_fused` fell back to a kernel several times slower; it now uses the flash_attn package (error against float64 the same).
+Never index a batch by a Python list in a block: it stalls the GPU each time (`characters.at`). Unchanged cards aren't
+encoded again (`_encoded`).
+
 ### Per character, and which passes (2026-10-07, with the IP-Adapter)
 
 Every card used to go over the whole image, so two characters' references blended into one.

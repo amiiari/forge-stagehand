@@ -167,6 +167,7 @@ def _state_dict(name):
 
     import networks
     from backend.state_dict import state_dict_prefix_replace
+    from backend.utils import load_torch_file
 
     on_disk = networks.available_network_aliases.get(name) or networks.available_networks.get(name)
     if on_disk is None:
@@ -176,7 +177,7 @@ def _state_dict(name):
         return None
     key = (on_disk.filename, os.path.getmtime(on_disk.filename))
     if key not in _files:
-        sd = networks.load_lora_state_dict(on_disk.filename)
+        sd = load_torch_file(on_disk.filename)
         if any(k.startswith("lora_unet__") for k in sd):
             sd = state_dict_prefix_replace(sd, {"lora_unet__": "lora_unet_"})
         _files.clear()  # ponytail: keeps one batch's files; an LRU if switching sets gets slow

@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import threading
 from pathlib import Path
 
 import gradio as gr
@@ -261,12 +262,21 @@ def _schedule_steps(p, hr):
     return getattr(p, "firstpass_steps", p.steps), (config.total_steps(steps) if config else steps)
 
 
+_encoded = []  # the last few _encode calls: [(what they depend on, the result)]
+
+
 def _encode(p, texts, steps, hires_steps):
     """Prompt-editing schedules of each text: [(end_at_step, tokens [n, 1024])], real tokens only.
     is_negative_prompt keeps Anima's get_learned_conditioning off its reference-latent state."""
     texts = list(dict.fromkeys(t for t in texts if t))
     if not texts:
         return {}
+    # Unchanged cards aren't read again (0.3 s per image), as Forge does for the main prompt: its own list
+    # of what an encoding depends on, plus the text encoder's patches (a character LoRA's copy has its own)
+    key = (p.cached_params(texts, steps, p.extra_network_data, hires_steps), p.sd_model.forge_objects.clip.patcher.patches_uuid)
+    for known, out in _encoded:
+        if known == key:
+            return out
     conditioning = prompt_parser.SdConditioning(texts, is_negative_prompt=True, width=p.width, height=p.height)
     schedules = prompt_parser.get_learned_conditioning(p.sd_model, conditioning, steps, hires_steps)
     out = {}
@@ -276,6 +286,8 @@ def _encode(p, texts, steps, hires_steps):
             tokens = entry.cond.reshape(-1, entry.cond.shape[-1])
             entries.append((entry.end_at_step, tokens[: real_length(tokens)].detach()))
         out[text] = entries
+    _encoded.insert(0, (key, out))
+    del _encoded[4:]
     return out
 
 
@@ -299,8 +311,8 @@ def _card_mode(strength=None):
     x["whole"] = x["one_pass"] or x["global"]
     if not x["whole"]:
         return {}
-    x["label"] = "; ".join(label for on, label in (
-        (x["one_pass"], "one pass"), (x["global"], f"strength {x['strength']:g}")) if on)
+    # the strength always, so a paste brings it back (none written: an old image's 1)
+    x["label"] = "; ".join(["one pass"] * x["one_pass"] + [f"strength {x['strength']:g}"])
     return x
 
 
@@ -346,8 +358,21 @@ def _no_change(extra=0):
 SHARED = os.path.join(data_path, "stagehand character presets.json")
 PRESETS = os.path.join(os.path.dirname(os.path.abspath(shared.cmd_opts.ui_settings_file)), "stagehand character presets.json")
 _OC = re.compile(r"[(,]\s*OC\)$")  # "Ruby (OC)", "Fran (sait0moriyama, OC)": original characters
+# Gradio runs listeners at once (two cards' 💾, the panel's Save): one read-change-write at a time, or a
+# save is lost. Reentrant: the savers read and write through the locked helpers too.
+_PRESETS_LOCK = threading.RLock()
 
 
+def _locked(fn):
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with _PRESETS_LOCK:
+            return fn(*args, **kwargs)
+
+    return run
+
+
+@_locked
 def _read_presets(path, strict=False):
     """A presets file. strict (before writing): an existing file that can't be read raises
     instead of reading as empty, so a save can't wipe it."""
@@ -391,9 +416,10 @@ def _presets_for_writing():
         return None
 
 
+@_locked
 def _write_presets(presets):
     # whole file to a temp first: a crash mid-write must not cost every saved character
-    tmp = PRESETS + ".tmp"
+    tmp = f"{PRESETS}.{os.getpid()}-{threading.get_ident()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(dict(sorted(presets.items(), key=lambda kv: kv[0].lower())), f, ensure_ascii=False, indent=2)
     os.replace(tmp, PRESETS)
@@ -404,6 +430,7 @@ def _presets_json():
     return json.dumps(_presets(), ensure_ascii=False)
 
 
+@_locked
 def _save_preset(name, prompt, uc):
     name = (name or "").strip()
     if not name:
@@ -425,6 +452,7 @@ def _save_preset(name, prompt, uc):
     return _presets_json()
 
 
+@_locked
 def _delete_preset(name):
     """True when one of your presets was deleted. A shared one can't be: only your copy of it."""
     if not name:  # nothing picked, or the confirmation was cancelled
@@ -462,6 +490,7 @@ def _tab_pick(name):
     return name or "", preset.get("prompt", ""), preset.get("uc", "")
 
 
+@_locked
 def _tab_save(picked, name, prompt, uc, search):
     """Saves the editor under its name; a changed name renames the picked preset."""
     name = (name or "").strip()
@@ -632,20 +661,25 @@ def _clear_on_paste(infotext, params):
     if "Steps" not in params:
         return
     base, chars = read(params.get("Prompt", ""))
-    if chars:
+    # A character with no text left (a card that was only a LoRA tag, a wildcard that rolled
+    # nothing) still took her place. A card would drop her, so the lines stay in the prompts,
+    # where before_process reads them as the image had them.
+    lines = any(not c["text"] for c in chars.values())
+    if chars and not lines:
         params["Prompt"] = base
         for n, c in chars.items():
             params[f"Char {n} prompt"], params[f"Char {n} name"], params[f"Char {n} position"] = c["text"], c["name"], c["box"]
             params[f"Char {n} share"] = c["share"]
     negative, ucs = read(params.get("Negative prompt", ""))
-    if ucs:
+    if ucs and not lines:
         params["Negative prompt"] = negative
         for n, c in ucs.items():
             params[f"Char {n} UC"] = c["text"]
     # Positions are written exactly when someone was placed by hand; grid cells mean Grid.
     positions = [params.get(f"Char {n} position") for n in range(1, MAX_CHARS + 1)]
     if any(positions):  # without positions the image doesn't say, so the switch is left alone
-        params.setdefault("Char placement", "Grid" if any(parse_cell(v) for v in positions if v) else "Boxes")
+        # any grid point, as before_process reads it ("B3 + D3" is no single cell)
+        params.setdefault("Char placement", "Grid" if any(_of_kind(_parse_place(v), 2) for v in positions if v) else "Boxes")
     # pasted characters are switched on, and so is the feature when the image had any
     if any(params.get(f"Char {n} prompt") for n in range(1, MAX_CHARS + 1)):
         params.setdefault("Char feature", "True")
@@ -716,8 +750,9 @@ def _with_characters(text, a):
     ucs = image.get("uc_raw") or image["uc"]
     names = info.get("names", {})
     shares = info.get("shares", {})
+    # every character, also one with no text left: she still took her place (_clear_on_paste)
     positive = show(prompt, [(n, names.get(n, ""), None if info["auto"] else _format_place(info["boxes"][n]), prompts.get(n, ""), shares.get(n))
-                             for n in info["numbers"]])
+                             for n in info["numbers"]], empty=True)
     negative = show(negative or "", [(n, "", None, ucs.get(n, "")) for n in info["numbers"]])
     params = text[len(body):].lstrip(chr(10))  # with an empty prompt and negative, strip() ate the newline
     return f"{positive}{chr(10) + 'Negative prompt: ' + negative if negative else ''}{chr(10)}{params}".strip()
@@ -935,7 +970,8 @@ class CharacterPrompts(scripts.Script):
                 auto = gr.Checkbox(value=True, label="AI's Choice", elem_id=f"nai_{tab}_chars_auto", elem_classes=["nai-hidden"])
                 manual = gr.Radio(list(MANUAL), value=MANUAL[0], show_label=False, container=False, elem_id=f"nai_{tab}_chars_manual", elem_classes=["nai-manual"], scale=0, min_width=160)
                 # how far each character's area follows her own card; the rest is one prompt with everyone in it
-                strength = gr.Slider(0, 1, value=float(getattr(shared.opts, "stagehand_cp_region_strength", 0.65)), step=0.05,
+                self._built_strength = float(getattr(shared.opts, "stagehand_cp_region_strength", 0.65))  # process_batch
+                strength = gr.Slider(0, 1, value=self._built_strength, step=0.05,
                                      label="Card strength", elem_id=f"nai_{tab}_chars_strength", elem_classes=["nai-strength"], scale=0, min_width=200)
                 # Reset, Switch and the canvas toggles: stagehand.js builds them in here
                 gr.HTML("", elem_id=f"nai_{tab}_chars_tools", elem_classes=["nai-title-cell", "nai-tools"])
@@ -1052,7 +1088,11 @@ class CharacterPrompts(scripts.Script):
         faces = [params.get(f"Char {n} ADetailer face", FACES[0]) for n in range(1, MAX_CHARS + 1)]
         if all(f == FACES[0] for f in faces):
             return None
-        return _pack(True, [(True, "", "", "", "", face, SHARE) for face in faces], True, MANUAL[0])
+        # + the card strength, as ui() returns it: one arg short and the batch tabs drop all of it
+        # (their length check), Face picks included. None = the panel's default, as for API callers
+        cards = params.get("Char cards")
+        strength = None if cards is None else float((re.findall(r"strength ([\d.]+)", cards) or [1])[0])
+        return _pack(True, [(True, "", "", "", "", face, SHARE) for face in faces], True, MANUAL[0]) + [strength]
 
     def prompt_lines(self, prompt, negative, *args):
         """(prompt, negative) with this job's cards written in as the PNG info's character
@@ -1178,10 +1218,12 @@ class CharacterPrompts(scripts.Script):
         start = batch_number * p.batch_size
         # read here: API override_settings are in effect by now. An API caller's own value (forge link's
         # included) beats the slider's: Forge fills a caller's missing script args with the UI defaults
+        # -- which is also how a caller who didn't send it looks: the slider at its build-time
+        # value gets the Setting as it is now (it says it's what API callers get)
         sent = "stagehand_cp_region_strength" in (getattr(p, "override_settings", None) or {})
-        x = info["x"] = _card_mode(None if sent else _strength(args))
-        if x:
-            p.extra_generation_params["Char cards"] = x["label"]
+        strength = _strength(args)
+        x = info["x"] = _card_mode(None if sent or strength == getattr(self, "_built_strength", None) else strength)
+        p.extra_generation_params["Char cards"] = x["label"] if x else "strength 1"
         for k in range(len(p.prompts)):
             image = info["images"].get(start + k)
             if image is None:

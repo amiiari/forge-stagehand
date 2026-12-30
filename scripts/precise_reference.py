@@ -55,6 +55,9 @@ CARD_FIELDS = 4  # image, type, strength, fidelity
 EXTRA_FIELDS = 3
 # and after those, one per card: a Pose card's depth ControlNet with 2+ characters
 TARGETS = ["Whole image"] + [f"Character {n}" for n in range(1, 11)]  # Character Prompts' 10 cards
+# A deleted character's cards are hidden with "deleted Character 2" as their target, image and
+# all, so an undo can show them again (_act); _cards never uses them.
+DROPPED = "deleted "
 INFOTEXT = ("image", "type", "strength", "fidelity", "for", "hires", "ADetailer", "depth")
 
 
@@ -69,7 +72,8 @@ def _target(value):
 def _cards(args):
     """Per card: (image, type, strength, fidelity, target, in Hires, in ADetailer, depth). Forge's
     API pads an older caller's shorter list with the UI defaults (whole image, in neither
-    pass); its panel-wide ADetailer flag, when set, still puts every card in ADetailer."""
+    pass); its panel-wide ADetailer flag, when set, still puts every card in ADetailer.
+    A deleted character's card (DROPPED, kept for an undo) has no image: it's never used."""
     base = MAX_REFS * CARD_FIELDS
     legacy = len(args) > base and bool(args[base])
     extra = list(args[base + 2 :])
@@ -78,7 +82,10 @@ def _cards(args):
     for i in range(MAX_REFS):
         more = extra[i * EXTRA_FIELDS : (i + 1) * EXTRA_FIELDS]
         target, hires, adetailer = more if len(more) == EXTRA_FIELDS else (None, False, False)
-        out.append(tuple(args[i * CARD_FIELDS : (i + 1) * CARD_FIELDS]) + (_target(target), bool(hires), bool(adetailer) or legacy, bool(depth[i])))
+        card = tuple(args[i * CARD_FIELDS : (i + 1) * CARD_FIELDS])
+        if card and isinstance(target, str) and target.startswith(DROPPED):
+            card = (None,) + card[1:]
+        out.append(card + (_target(target), bool(hires), bool(adetailer) or legacy, bool(depth[i])))
     return out
 
 
@@ -86,15 +93,29 @@ def _cards(args):
 # the file), so each reference is kept as a copy here, and that path goes into the image's PNG
 # info: pasting the image -- or a batch tab re-running it -- loads the reference back.
 REFERENCE_DIR = os.path.join(data_path, "outputs", "stagehand references")
+_KEPT = re.compile(r"reference [0-9a-f]{12}\.png")  # _keep's names
+
+
+def _kept(path):
+    """The file, when path is one of the kept copies, else None. A PNG info (or an API caller)
+    can name any file; only these get opened or handed to Gradio to serve."""
+    if not isinstance(path, str) or not os.path.isfile(path):
+        return None
+    real = os.path.realpath(path)
+    inside = os.path.normcase(os.path.dirname(real)) == os.path.normcase(os.path.realpath(REFERENCE_DIR))
+    return real if inside and _KEPT.fullmatch(os.path.basename(real)) else None
 
 
 def _as_array(image):
-    """UI images arrive as PIL, API callers send base64 or a path; "" is no image."""
+    """UI images arrive as PIL, API callers send base64 or a kept copy's path; "" is no image."""
     if not has_image(image):
         return None
     if isinstance(image, str):
         if os.path.isfile(image):
-            with Image.open(image) as im:
+            if not _kept(image):
+                print(f"[Precise Reference] {image} isn't one of the kept references in {REFERENCE_DIR} -- skipped")
+                return None
+            with Image.open(_kept(image)) as im:
                 return flatten(im)
         from modules.api.api import decode_base64_to_image
 
@@ -120,10 +141,10 @@ def _pasted_image(params, n):
     if "Steps" not in params:
         return None
     path = params.get(f"PR {n} image")
-    if path and os.path.isfile(path):
-        return gr.update(value=path)
+    if _kept(path):
+        return gr.update(value=_kept(path))
     if path:
-        print(f"[Precise Reference] reference {n} isn't at {path} anymore -- card left empty")
+        print(f"[Precise Reference] reference {n} at {path} is gone, or isn't one of the kept copies -- card left empty")
     return gr.update(value=None)
 
 
@@ -225,17 +246,19 @@ def _hook_adetailer() -> None:
 
 
 def _adder(kind):
-    """The panel's + buttons: a whole-image card (a target an undo left on a hidden card is reset)."""
+    """The panel's + buttons: a fresh whole-image card (what a hidden card kept -- a deleted
+    character's image, a target an undo left -- is reset)."""
 
     def add(shown):
         shown = list(shown)
-        targets, kinds = [gr.update()] * MAX_REFS, [gr.update()] * MAX_REFS
+        fields = [gr.update()] * (MAX_REFS * len(EMPTY))
         if False in shown:
             i = shown.index(False)
-            shown[i], targets[i], kinds[i] = True, TARGETS[0], kind
+            shown[i] = True
+            fields[i * len(EMPTY) : (i + 1) * len(EMPTY)] = (EMPTY[0], kind) + EMPTY[2:]
         else:
             gr.Warning(f"All {MAX_REFS} references are in use. Remove one first.")
-        return [shown] + [gr.update(visible=v) for v in shown] + targets + kinds
+        return [shown] + [gr.update(visible=v) for v in shown] + fields
 
     return add
 
@@ -245,9 +268,10 @@ EMPTY = (None, "Character", 1.0, 1.0, TARGETS[0], False, False, True)  # a fresh
 
 def _act(text, shown, *values):
     """What a character card does to her references (stagehand.js writes it, as JSON):
-    add n -- a new card for character n; drop n -- remove hers (her card was deleted);
-    copy from to -- her references again for the duplicate, as many as fit; swap a b -- the
-    cards were reordered; targets [...] -- an undo puts them back.
+    add n -- a new card for character n; drop n -- hide hers, kept for an undo (her card was
+    deleted); copy from to -- her references again for the duplicate, as many as fit; swap a b
+    -- the cards were reordered; targets [...] -- an undo / redo puts them back (and shows a
+    deleted character's again, or hides them).
     values: every card's (image, type, strength, fidelity, for, hires, ADetailer, depth)."""
     shown = list(shown)
     size = len(EMPTY)
@@ -268,7 +292,7 @@ def _act(text, shown, *values):
     elif op == "drop":
         for i in range(MAX_REFS):
             if shown[i] and owner(cards[i]) == int(action["n"]):
-                shown[i], cards[i] = False, list(EMPTY)
+                shown[i], cards[i][4] = False, DROPPED + target(action["n"])
     elif op == "copy":
         hers = [i for i in range(MAX_REFS) if shown[i] and owner(cards[i]) == int(action["from"])]
         for i, j in zip(hers, free):
@@ -281,9 +305,17 @@ def _act(text, shown, *values):
             card[4] = target(b) if owner(card) == a else target(a) if owner(card) == b else card[4]
     elif op == "targets":
         for i, value in enumerate(list(action["values"])[:MAX_REFS]):
-            if shown[i] and isinstance(value, str):
+            if not isinstance(value, str):
+                continue
+            if shown[i] and value == DROPPED + str(cards[i][4]):  # a redo of her delete
+                shown[i], cards[i][4] = False, value
+            elif shown[i] and not value.startswith(DROPPED):
                 cards[i][4] = value
-    return [shown] + [gr.update(visible=v) for v in shown] + [v for card in cards for v in card]
+            elif not shown[i] and cards[i][4] == DROPPED + value:  # an undo of it: her card as it was
+                shown[i], cards[i][4] = True, value
+    # a hidden card's image is left as it is: sent back, it could reveal the card (_revealer)
+    return [shown] + [gr.update(visible=v) for v in shown] + [
+        v if j or shown[i] else gr.update() for i, card in enumerate(cards) for j, v in enumerate(card)]
 
 
 def _remover(i):
@@ -362,7 +394,6 @@ class PreciseReference(scripts.Script):
             cards = []
             buttons = [add, add_pose]
             extras = []
-            kinds = []
             depths = []
             every = []  # each card's fields in _act's order
 
@@ -412,7 +443,6 @@ class PreciseReference(scripts.Script):
                 fields = [image, kind, strength, fidelity]
                 components += fields
                 extras += [target, hires, adetailer]
-                kinds.append(kind)
                 depths.append(depth)
                 every += [image, kind, strength, fidelity, target, hires, adetailer, depth]
                 infotext += [
@@ -427,7 +457,7 @@ class PreciseReference(scripts.Script):
                 ]
 
             for button, kind in ((add, "Character"), (add_pose, "Pose")):
-                button.click(fn=_adder(kind), inputs=[shown], outputs=[shown] + cards + extras[::EXTRA_FIELDS] + kinds, show_progress=False)
+                button.click(fn=_adder(kind), inputs=[shown], outputs=[shown] + cards + every, show_progress=False)
             action.input(fn=_act, inputs=[action, shown] + every, outputs=[shown] + cards + every, show_progress=False)
             gr.HTML(HELP)
             components.append(in_adetailer)
@@ -451,7 +481,7 @@ class PreciseReference(scripts.Script):
         args, extras, depths, found = [], [], [], False
         for n in range(1, MAX_REFS + 1):
             path = params.get(f"PR {n} image")
-            path = path if path and os.path.isfile(path) else None
+            path = _kept(path)
             found = found or path is not None
             try:
                 strength, fidelity = float(params[f"PR {n} strength"]), float(params[f"PR {n} fidelity"])

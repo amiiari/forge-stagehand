@@ -78,7 +78,8 @@
     function references(id) {
         if (!featureOn(id, "pr")) return 0;
         let count = 0;
-        for (let n = 1; n <= 4; n++) if (el(`nai_${id}_pr${n}_image`)?.querySelector("img")) count++;
+        // shown cards only: a deleted character's stay filled, hidden, for an undo (precise_reference.py's _act)
+        for (let n = 1; n <= 4; n++) if (shownCard(el(`nai_${id}_pr${n}`)) && el(`nai_${id}_pr${n}_image`)?.querySelector("img")) count++;
         return count;
     }
 

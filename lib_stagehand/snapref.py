@@ -27,6 +27,13 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
+from lib_stagehand.characters import at
+
+try:
+    import flash_attn_2_cuda  # Forge's --flash package
+except Exception:
+    flash_attn_2_cuda = None
+
 KEY = "stagehand_snapref"
 PREFIX = "anima_ref_kv."
 MEGAPIXELS = 1.0  # what it was trained on
@@ -148,7 +155,11 @@ def _fused(q, k, v):
     """Fused attention and its log-sum-exp: [B, H, S, D], [B, H, S, 1], both float32."""
     try:
         out, lse = torch.ops.aten._scaled_dot_product_flash_attention(q, k, v, 0.0, False, False)[:2]
-    except (RuntimeError, AttributeError):
+    except (RuntimeError, AttributeError):  # PyTorch for Windows is built without it
+        if flash_attn_2_cuda is not None:  # the same kernel from its own package: as exact, 2 s faster per image
+            out, lse = flash_attn_2_cuda.fwd(*(t.transpose(1, 2).contiguous() for t in (q, k, v)), None, None, 0.0,
+                                             q.shape[-1] ** -0.5, False, -1, -1, 0.0, False, None)[:2]
+            return out.transpose(1, 2).float(), lse.float()[..., None]
         out, lse = torch.ops.aten._scaled_dot_product_efficient_attention(q, k, v, None, True, 0.0, False)[:2]
     return out.float(), lse.float()[..., : q.shape[2], None]
 
@@ -159,7 +170,7 @@ def merged_attention(q, k, v, rows, groups):
     added to the group's attention logits (-inf: not read)."""
     b, s, h, d = q.shape
     q, k, v = (t.transpose(1, 2) for t in (q, k, v))
-    sel = torch.as_tensor(rows, device=q.device)
+    sel = at(rows)
     spread = lambda t: t.to(q.dtype).transpose(1, 2).expand(len(rows), -1, -1, -1)  # noqa: E731
     if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
         out, lse = _fused(q, k, v)
